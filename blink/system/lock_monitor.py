@@ -143,10 +143,14 @@ else:
         _xss = ctypes.cdll.LoadLibrary("libXss.so.1")
         _x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
         _x11.XOpenDisplay.restype = ctypes.c_void_p
+        _x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        _x11.XCloseDisplay.restype = ctypes.c_int
         _x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
         _x11.XDefaultRootWindow.restype = ctypes.c_ulong
         _x11.XKeysymToKeycode.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
         _x11.XKeysymToKeycode.restype = ctypes.c_ubyte
+        _x11.XQueryKeymap.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        _x11.XQueryKeymap.restype = ctypes.c_int
         _xss.XScreenSaverQueryInfo.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_void_p]
         resolve_x11_env()
         _x11_dpy = _x11.XOpenDisplay(None)
@@ -506,67 +510,83 @@ class LinuxLockMonitor:
 
         super_codes: Tuple[int, ...] = (133, 134)
         enter_codes: Tuple[int, ...] = (36, 104)
-        if not wayland and _x11 and _ensure_x11_display() and _x11_dpy:
+        # Dedicated Display* for this thread so libX11 is never shared across threads without XInitThreads
+        poll_dpy = None
+        if not wayland and _x11:
             try:
-                sc = [int(_x11.XKeysymToKeycode(_x11_dpy, ks)) for ks in (0xFFEB, 0xFFEC)]
-                ec = [int(_x11.XKeysymToKeycode(_x11_dpy, ks)) for ks in (0xFF0D, 0xFF8D)]
-                sc = [c for c in sc if c > 0]
-                ec = [c for c in ec if c > 0]
-                if sc:
-                    super_codes = tuple(sc)
-                if ec:
-                    enter_codes = tuple(ec)
+                resolve_x11_env()
+                poll_dpy = _x11.XOpenDisplay(None)
+                if poll_dpy:
+                    sc = [int(_x11.XKeysymToKeycode(poll_dpy, ks)) for ks in (0xFFEB, 0xFFEC)]
+                    ec = [int(_x11.XKeysymToKeycode(poll_dpy, ks)) for ks in (0xFF0D, 0xFF8D)]
+                    sc = [c for c in sc if c > 0]
+                    ec = [c for c in ec if c > 0]
+                    if sc:
+                        super_codes = tuple(sc)
+                    if ec:
+                        enter_codes = tuple(ec)
             except Exception:
-                pass
+                poll_dpy = None
 
-        while self._running:
-            if self.is_screen_locked:
-                # 10 Hz lightweight X11 keymap check (zero D-Bus traffic while locked!)
-                self._wake_event.wait(timeout=0.10)
-            elif self._dbus_subscribed:
-                # Signals drive state changes; slow heartbeat only as safety net (~0% idle CPU)
-                self._wake_event.wait(timeout=30.0)
-            else:
-                self._wake_event.wait(timeout=1.5)
+        try:
+            while self._running:
+                if self.is_screen_locked:
+                    # 10 Hz lightweight X11 keymap check (zero D-Bus traffic while locked!)
+                    self._wake_event.wait(timeout=0.10)
+                elif self._dbus_subscribed:
+                    # Signals drive state changes; slow heartbeat only as safety net (~0% idle CPU)
+                    self._wake_event.wait(timeout=30.0)
+                else:
+                    self._wake_event.wait(timeout=1.5)
 
-            if not self._running:
-                break
-            self._wake_event.clear()
+                if not self._running:
+                    break
+                self._wake_event.clear()
 
-            try:
-                now = time.monotonic()
-                # When D-Bus signals are active, avoid spamming GetActive/LockedHint continuously
-                sync_interval = 15.0 if self._dbus_subscribed else 1.5
-                if (not self.is_screen_locked) or (now - last_lock_sync) >= sync_interval:
-                    locked = self.is_screen_actually_locked()
-                    last_lock_sync = now
-                    if locked != self.is_screen_locked:
-                        self._on_screensaver_active_changed(locked)
-                        super_was_down = False
-                        enter_was_down = False
+                try:
+                    now = time.monotonic()
+                    # When D-Bus signals are active, avoid spamming GetActive/LockedHint continuously
+                    sync_interval = 15.0 if self._dbus_subscribed else 1.5
+                    if (not self.is_screen_locked) or (now - last_lock_sync) >= sync_interval:
+                        locked = self.is_screen_actually_locked()
+                        last_lock_sync = now
+                        if locked != self.is_screen_locked:
+                            self._on_screensaver_active_changed(locked)
+                            super_was_down = False
+                            enter_was_down = False
 
-                if self.is_screen_locked and not wayland and _ensure_x11_display() and _x11 and _x11_dpy:
-                    keymap = (ctypes.c_char * 32)()
-                    _x11.XQueryKeymap(_x11_dpy, keymap)
-                    raw = keymap.raw
-                    super_down = any(bool(raw[c // 8] & (1 << (c % 8))) for c in super_codes)
-                    enter_down = any(bool(raw[c // 8] & (1 << (c % 8))) for c in enter_codes)
+                    if self.is_screen_locked and not wayland and _x11:
+                        if not poll_dpy:
+                            resolve_x11_env()
+                            poll_dpy = _x11.XOpenDisplay(None)
+                        if poll_dpy:
+                            keymap = (ctypes.c_char * 32)()
+                            _x11.XQueryKeymap(poll_dpy, keymap)
+                            raw = keymap.raw
+                            super_down = any(bool(raw[c // 8] & (1 << (c % 8))) for c in super_codes)
+                            enter_down = any(bool(raw[c // 8] & (1 << (c % 8))) for c in enter_codes)
 
-                    if super_down and not super_was_down:
-                        super_was_down = True
-                        print("[LockMonitor] Windows / Super key pressed on lockscreen.")
-                        self._emit_activity("super")
-                    elif not super_down:
-                        super_was_down = False
+                            if super_down and not super_was_down:
+                                super_was_down = True
+                                print("[LockMonitor] Windows / Super key pressed on lockscreen.")
+                                self._emit_activity("super")
+                            elif not super_down:
+                                super_was_down = False
 
-                    if enter_down and not enter_was_down:
-                        enter_was_down = True
-                        print("[LockMonitor] Enter key pressed on lockscreen.")
-                        self._emit_activity("enter")
-                    elif not enter_down:
-                        enter_was_down = False
-            except Exception:
-                pass
+                            if enter_down and not enter_was_down:
+                                enter_was_down = True
+                                print("[LockMonitor] Enter key pressed on lockscreen.")
+                                self._emit_activity("enter")
+                            elif not enter_down:
+                                enter_was_down = False
+                except Exception:
+                    pass
+        finally:
+            if poll_dpy and _x11:
+                try:
+                    _x11.XCloseDisplay(poll_dpy)
+                except Exception:
+                    pass
 
     def _run_loop(self) -> None:
         try:

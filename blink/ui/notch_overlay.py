@@ -48,6 +48,7 @@ else:
 
     try:
         x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
         x11.XOpenDisplay.restype = ctypes.c_void_p
         x11.XReparentWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int]
         x11.XRaiseWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
@@ -57,6 +58,7 @@ else:
         x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
         x11.XDefaultRootWindow.restype = ctypes.c_ulong
         x11.XFlush.argtypes = [ctypes.c_void_p]
+        x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
         _X11_DISP = x11.XOpenDisplay(None)
 
         # Resilient X11 error handler
@@ -325,6 +327,8 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self.reposition()
 
         self._anim_running = False
+        self._anim_source_id: Optional[int] = None
+        self._watchdog_id: Optional[int] = None
         self._is_desktop_preview = False
         self._is_active = False
         self._phase_deadline: float = 0.0
@@ -384,10 +388,38 @@ class LinuxNotchOverlayWindow(Gtk.Window):
             return
         if not getattr(self, "_anim_running", False):
             self._anim_running = True
-            GLib.timeout_add(16, self._on_anim_frame)
+            self._anim_source_id = GLib.timeout_add(16, self._on_anim_frame)
 
     def _stop_anim_loop(self) -> None:
         self._anim_running = False
+        src_id = getattr(self, "_anim_source_id", None)
+        if src_id is not None:
+            try:
+                GLib.source_remove(src_id)
+            except Exception:
+                pass
+            self._anim_source_id = None
+
+    def _cancel_watchdog(self) -> None:
+        wd_id = getattr(self, "_watchdog_id", None)
+        if wd_id is not None:
+            try:
+                GLib.source_remove(wd_id)
+            except Exception:
+                pass
+            self._watchdog_id = None
+
+    def _arm_watchdog(self, timeout_ms: int) -> None:
+        self._cancel_watchdog()
+        if getattr(self, "_is_dead", False) or getattr(self, "_closing", False):
+            return
+        self._watchdog_id = GLib.timeout_add(max(500, int(timeout_ms)), self._watchdog_dismiss)
+
+    def _watchdog_dismiss(self) -> bool:
+        self._watchdog_id = None
+        if self.phase != OverlayPhase.PASSWORD_ENTRY:
+            self.clean_close()
+        return False
 
     def _cancel_auto_collapse(self) -> None:
         if self._auto_collapse_id is not None:
@@ -433,6 +465,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
     def _destroy_gtk_widgets(self) -> bool:
         try:
             self.set_accept_focus(False)
+            self.set_opacity(0.0)
             self.entry_wrapper.hide()
             self.hide()
             gdk_win = self.get_window()
@@ -446,8 +479,6 @@ class LinuxNotchOverlayWindow(Gtk.Window):
             self._current_parent_xid = None
             self.destroy()
             AnimationAssets.release_secondary()
-            while Gtk.events_pending():
-                Gtk.main_iteration_do(False)
             if x11 and _X11_DISP:
                 x11.XFlush(_X11_DISP)
         except Exception:
@@ -460,6 +491,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self._is_dead = True
         self._stop_anim_loop()
         self._cancel_auto_collapse()
+        self._cancel_watchdog()
         if self._error_reset_id is not None:
             try:
                 GLib.source_remove(self._error_reset_id)
@@ -635,6 +667,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self._cancel_auto_collapse()
         self._is_active = True
         self._phase_deadline = time.monotonic() + 12.0
+        self._arm_watchdog(12500)
         AnimationAssets.ensure_idle(int(self.video_size))
         self.set_accept_focus(False)
         self.entry_wrapper.hide()
@@ -690,6 +723,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
                 self._pwd_done_event.set()
             return
         self._cancel_auto_collapse()
+        self._cancel_watchdog()
         self._is_active = True
         self._is_desktop_preview = True
 
@@ -786,6 +820,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
             return False
         self._cancel_auto_collapse()
         self._phase_deadline = time.monotonic() + max(2.0, auto_collapse_ms / 1000.0 + 1.5)
+        self._arm_watchdog(int(max(1800, auto_collapse_ms + 1200)))
         AnimationAssets.ensure_unlock(int(self.video_size))
         self.set_accept_focus(False)
         self.entry_wrapper.hide()
@@ -809,6 +844,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
             return False
         self._cancel_auto_collapse()
         self._phase_deadline = time.monotonic() + max(2.5, auto_collapse_ms / 1000.0 + 1.5)
+        self._arm_watchdog(int(max(2400, auto_collapse_ms + 1200)))
         AnimationAssets.ensure_failure(int(self.video_size))
         self.set_accept_focus(False)
         self.entry_wrapper.hide()
@@ -838,12 +874,6 @@ class LinuxNotchOverlayWindow(Gtk.Window):
     def _flush_updates(self) -> None:
         if getattr(self, "_is_dead", False) or not self._is_allowed_to_show():
             return
-        gdk_win = self.get_window()
-        if gdk_win and not gdk_win.is_destroyed():
-            try:
-                gdk_win.process_updates(True)
-            except Exception:
-                pass
         if x11 and _X11_DISP:
             try:
                 x11.XFlush(_X11_DISP)

@@ -2999,7 +2999,7 @@ class SettingsWindow(Gtk.Window):
         if hasattr(self, "_test_coordinator") and self._test_coordinator is not None:
             self._test_coordinator.stop_all_active()
 
-        self._test_coordinator = FaceUnlockCoordinator()
+        self._test_coordinator = FaceUnlockCoordinator(start_monitors=False)
         self._test_coordinator.overlay._is_desktop_preview = True
         self._test_coordinator.test_scan()
 

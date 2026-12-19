@@ -523,6 +523,37 @@ class VisionLivenessUpdaterTests(unittest.TestCase):
                 self.assertFalse(watcher._is_screen_locked_fast())
                 m_dbus.assert_not_called()
 
+    def test_x11_ctypes_signatures_and_overlay_watchdog(self):
+        import ctypes
+        from blink.system import lock_monitor
+        from blink.ui import notch_overlay
+
+        if lock_monitor._x11 is not None:
+            self.assertEqual(lock_monitor._x11.XOpenDisplay.restype, ctypes.c_void_p)
+            self.assertEqual(lock_monitor._x11.XCloseDisplay.argtypes, [ctypes.c_void_p])
+            self.assertEqual(lock_monitor._x11.XQueryKeymap.argtypes, [ctypes.c_void_p, ctypes.c_char_p])
+            self.assertEqual(lock_monitor._x11.XQueryKeymap.restype, ctypes.c_int)
+
+        if notch_overlay.x11 is not None:
+            self.assertEqual(notch_overlay.x11.XOpenDisplay.argtypes, [ctypes.c_char_p])
+            self.assertEqual(notch_overlay.x11.XOpenDisplay.restype, ctypes.c_void_p)
+            self.assertEqual(notch_overlay.x11.XSetErrorHandler.argtypes, [ctypes.c_void_p])
+
+        ov = notch_overlay.LinuxNotchOverlayWindow.__new__(notch_overlay.LinuxNotchOverlayWindow)
+        ov._is_dead = False
+        ov._closing = False
+        ov._anim_source_id = 42
+        ov._watchdog_id = 99
+        ov.phase = notch_overlay.OverlayPhase.SCANNING
+        with mock.patch("blink.ui.notch_overlay.GLib.source_remove") as m_rem, \
+             mock.patch.object(ov, "clean_close") as m_close:
+            ov._stop_anim_loop()
+            m_rem.assert_called_once_with(42)
+            self.assertIsNone(ov._anim_source_id)
+            ov._watchdog_dismiss()
+            m_close.assert_called_once()
+            self.assertIsNone(ov._watchdog_id)
+
 
 if __name__ == "__main__":
     unittest.main()

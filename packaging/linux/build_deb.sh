@@ -390,9 +390,9 @@ systemctl --global enable blink.service 2>/dev/null || true
 for u in $TARGET_USERS; do
     UID_NUM="$(id -u "$u" 2>/dev/null || true)"
     if [ -n "${UID_NUM}" ] && [ -d "/run/user/${UID_NUM}" ] && command -v runuser >/dev/null 2>&1; then
-        runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/${UID_NUM}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${UID_NUM}/bus" \
+        timeout 5 runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/${UID_NUM}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${UID_NUM}/bus" \
             systemctl --user daemon-reload 2>/dev/null || true
-        runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/${UID_NUM}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${UID_NUM}/bus" \
+        timeout 5 runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/${UID_NUM}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${UID_NUM}/bus" \
             systemctl --user enable blink.service 2>/dev/null || true
     fi
 done

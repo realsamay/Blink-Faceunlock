@@ -320,21 +320,25 @@ class FaceUnlockCoordinator:
                 return
 
             with self._auth_gate_lock:
-                ok = self.authenticate_with_fallback(
-                    target_name=str(req.get("target_name", "Protected Item")),
-                    target_icon=req.get("target_icon"),
-                    max_attempts=int(req.get("max_attempts", 2)),
-                    allow_password_fallback=bool(req.get("allow_password_fallback", True)),
-                )
-                if ok and self.overlay and not getattr(self.overlay, "_is_dead", False):
-                    time.sleep(0.38)
-                    overlay_ref = self.overlay
-                    self.overlay = None
-                    self._run_on_ui(overlay_ref.clean_close)
-                if BlinkSettings.load().effective_security_policy().get("clear_key_after_op"):
-                    SecureCredentialManager.lock_session()
-                gc.collect()
-                _trim_heap()
+                ok = False
+                try:
+                    ok = self.authenticate_with_fallback(
+                        target_name=str(req.get("target_name", "Protected Item")),
+                        target_icon=req.get("target_icon"),
+                        max_attempts=int(req.get("max_attempts", 2)),
+                        allow_password_fallback=bool(req.get("allow_password_fallback", True)),
+                    )
+                finally:
+                    if self.overlay and not getattr(self.overlay, "_is_dead", False):
+                        if ok:
+                            time.sleep(0.38)
+                        overlay_ref = self.overlay
+                        self.overlay = None
+                        self._run_on_ui(overlay_ref.clean_close)
+                    if BlinkSettings.load().effective_security_policy().get("clear_key_after_op"):
+                        SecureCredentialManager.lock_session()
+                    gc.collect()
+                    _trim_heap()
             conn.sendall((json.dumps({"ok": bool(ok)}) + "\n").encode("utf-8"))
         except Exception:
             try:
@@ -871,6 +875,7 @@ class FaceUnlockCoordinator:
         if not force:
             self._scan_attempted_for_lock = True
         scan_outcome = "no_resolution"
+        scan_overlay = None
         policy = self.settings.effective_security_policy()
         try:
             print(f"[Coordinator] Starting scan cycle (generation {generation}, force={force}, camera={self.settings.camera_index})...")
@@ -917,6 +922,7 @@ class FaceUnlockCoordinator:
             # 2. Camera is live and delivering frames -> pop the Dynamic Island card instantaneously
             if self.settings.show_unlock_animation:
                 self.ensure_overlay()
+                scan_overlay = self.overlay
                 if force and self.overlay:
                     self.overlay._is_desktop_preview = True
                 if self.overlay:
@@ -1123,6 +1129,16 @@ class FaceUnlockCoordinator:
         finally:
             self.camera.stop()
             self._scan_in_progress = False
+            # Never strand an active scanning overlay if cancelled, superseded, or screen already unlocked
+            if scan_overlay and not getattr(scan_overlay, "_is_dead", False):
+                with self._lock:
+                    superseded = (generation != self.scan_generation)
+                if (superseded or scan_outcome == "cancelled") and self.overlay is scan_overlay:
+                    if not force and not LockMonitor.is_screen_actually_locked():
+                        self.overlay = None
+                        GLib.idle_add(scan_overlay.clean_close)
+                    elif scan_outcome == "cancelled":
+                        GLib.idle_add(scan_overlay.clean_close)
             if policy.get("clear_key_after_op"):
                 SecureCredentialManager.lock_session()
             gc.collect()
