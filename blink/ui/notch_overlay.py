@@ -69,6 +69,7 @@ else:
         x11 = None
         _X11_DISP = None
 
+from blink.core.config import BlinkSettings, log_security_event
 from blink.core.paths import get_resources_dir, get_resource_path
 from blink.core.crypto import SecureCredentialManager
 
@@ -84,9 +85,11 @@ class OverlayPhase(Enum):
 
 
 class AnimationAssets:
-    """Pre-decodes and caches 60 FPS Cairo surfaces for seamless, low-overhead playback."""
-    _loaded = False
+    """Lazy-loads and compacts 60 FPS Cairo surfaces on demand to minimize RAM footprint."""
     _loading_lock = threading.Lock()
+    _idle_loaded = False
+    _unlock_loaded = False
+    _failure_loaded = False
 
     idle_surfaces: List[cairo.ImageSurface] = []
     idle_buffers: List[np.ndarray] = []
@@ -97,38 +100,89 @@ class AnimationAssets:
     failure_surfaces: List[cairo.ImageSurface] = []
     failure_buffers: List[np.ndarray] = []
 
+    @staticmethod
+    def _load_video(filename: str, target_size: int = 116, max_frames: int = 60) -> Tuple[List[cairo.ImageSurface], List[np.ndarray]]:
+        path = RESOURCES_DIR / filename
+        surfs: List[cairo.ImageSurface] = []
+        bufs: List[np.ndarray] = []
+        if not path.is_file():
+            return surfs, bufs
+
+        cap = cv2.VideoCapture(str(path))
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        stride = max(1, total // max_frames) if (max_frames > 0 and total > max_frames) else 1
+        idx = 0
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if idx % stride == 0:
+                resized = cv2.resize(frame, (target_size, target_size), interpolation=cv2.INTER_AREA)
+                bgra = cv2.cvtColor(resized, cv2.COLOR_BGR2BGRA)
+                surf = cairo.ImageSurface.create_for_data(bgra, cairo.FORMAT_ARGB32, target_size, target_size, target_size * 4)
+                surfs.append(surf)
+                bufs.append(bgra)
+            idx += 1
+        cap.release()
+        return surfs, bufs
+
+    @classmethod
+    def ensure_idle(cls, target_size: int = 116) -> None:
+        if cls._idle_loaded:
+            return
+        with cls._loading_lock:
+            if not cls._idle_loaded:
+                cls.idle_surfaces, cls.idle_buffers = cls._load_video("idleanimation.mp4", target_size, max_frames=60)
+                cls._idle_loaded = True
+
+    @classmethod
+    def ensure_unlock(cls, target_size: int = 116) -> None:
+        if cls._unlock_loaded:
+            return
+        with cls._loading_lock:
+            if not cls._unlock_loaded:
+                cls.unlock_surfaces, cls.unlock_buffers = cls._load_video("unlockanimation.mp4", target_size, max_frames=40)
+                cls._unlock_loaded = True
+
+    @classmethod
+    def ensure_failure(cls, target_size: int = 116) -> None:
+        if cls._failure_loaded:
+            return
+        with cls._loading_lock:
+            if not cls._failure_loaded:
+                cls.failure_surfaces, cls.failure_buffers = cls._load_video("unsuccessfulunlockanimation.mp4", target_size, max_frames=45)
+                cls._failure_loaded = True
+
     @classmethod
     def load_all(cls, target_size: int = 116) -> None:
+        cls.ensure_idle(target_size)
+        cls.ensure_unlock(target_size)
+        cls.ensure_failure(target_size)
+
+    @classmethod
+    def release_secondary(cls) -> None:
+        """Releases secondary unlock/failure surface caches after pill closes to curb idle RSS."""
         with cls._loading_lock:
-            if cls._loaded:
-                return
+            cls.unlock_surfaces.clear()
+            cls.unlock_buffers.clear()
+            cls.failure_surfaces.clear()
+            cls.failure_buffers.clear()
+            cls._unlock_loaded = False
+            cls._failure_loaded = False
 
-            def _load_video(filename: str) -> Tuple[List[cairo.ImageSurface], List[np.ndarray]]:
-                path = RESOURCES_DIR / filename
-                surfs = []
-                bufs = []
-                if not path.is_file():
-                    return surfs, bufs
-
-                cap = cv2.VideoCapture(str(path))
-                while True:
-                    ret, frame = cap.read()
-                    if not ret:
-                        break
-                    resized = cv2.resize(frame, (target_size, target_size), interpolation=cv2.INTER_AREA)
-                    bgra = cv2.cvtColor(resized, cv2.COLOR_BGR2BGRA)
-                    surf = cairo.ImageSurface.create_for_data(bgra, cairo.FORMAT_ARGB32, target_size, target_size, target_size * 4)
-                    surfs.append(surf)
-                    bufs.append(bgra)
-                cap.release()
-                return surfs, bufs
-
-            cls.idle_surfaces, cls.idle_buffers = _load_video("idleanimation.mp4")
-            cls.unlock_surfaces, cls.unlock_buffers = _load_video("unlockanimation.mp4")
-            cls.failure_surfaces, cls.failure_buffers = _load_video("unsuccessfulunlockanimation.mp4")
-
-            cls._loaded = True
-            print(f"[AnimationAssets] Cached {len(cls.idle_surfaces)} idle, {len(cls.unlock_surfaces)} unlock, {len(cls.failure_surfaces)} failure surfaces (size: {target_size}x{target_size}).")
+    @classmethod
+    def release_all(cls) -> None:
+        """Releases all cached video frames after daemon stays idle."""
+        with cls._loading_lock:
+            cls.idle_surfaces.clear()
+            cls.idle_buffers.clear()
+            cls.unlock_surfaces.clear()
+            cls.unlock_buffers.clear()
+            cls.failure_surfaces.clear()
+            cls.failure_buffers.clear()
+            cls._idle_loaded = False
+            cls._unlock_loaded = False
+            cls._failure_loaded = False
 
 
 def _verify_unlock_password(pwd: str) -> bool:
@@ -156,6 +210,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         super().__init__(type=Gtk.WindowType.TOPLEVEL)
         self.on_retry_clicked = on_retry_clicked
         self._is_dead = False
+        self._closing = False
         self._current_parent_xid = None
 
         # Live morphed dimensions
@@ -167,12 +222,10 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self.target_rad = self.COMPACT_RAD
         self.video_size = self.VIDEO_SIZE
 
-        # Opacity cross-fade between scanning video & expanded password card
+        # Defer decoding animations until pill is actually shown (-31 MB startup RAM)
         self.video_alpha = 1.0
         self.password_ui_alpha = 0.0
-
-        # Preload animations into memory
-        AnimationAssets.load_all(target_size=int(self.video_size))
+        self._anim_step_counter = 0
 
         # Window configuration (TOPLEVEL + override_redirect enables full Gtk.Entry input & X11 top-bar float)
         self.set_decorated(False)
@@ -274,6 +327,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self._anim_running = False
         self._is_desktop_preview = False
         self._is_active = False
+        self._phase_deadline: float = 0.0
 
     @property
     def card_size(self) -> float:
@@ -376,21 +430,48 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         except Exception:
             pass
 
-    def clean_close(self) -> None:
-        self._cancel_auto_collapse()
-        self._is_active = False
-        self._is_dead = True
-        self._stop_anim_loop()
-        if not self._pwd_done_event.is_set():
-            self._pwd_done_event.set()
+    def _destroy_gtk_widgets(self) -> bool:
         try:
             self.set_accept_focus(False)
             self.entry_wrapper.hide()
             self.hide()
-            self.detach_from_screensaver()
+            gdk_win = self.get_window()
+            if x11 and _X11_DISP and gdk_win and not gdk_win.is_destroyed() and hasattr(gdk_win, "get_xid"):
+                try:
+                    xid = gdk_win.get_xid()
+                    x11.XUnmapWindow(_X11_DISP, xid)
+                    x11.XFlush(_X11_DISP)
+                except Exception:
+                    pass
+            self._current_parent_xid = None
             self.destroy()
+            AnimationAssets.release_secondary()
+            while Gtk.events_pending():
+                Gtk.main_iteration_do(False)
+            if x11 and _X11_DISP:
+                x11.XFlush(_X11_DISP)
         except Exception:
             pass
+        return False
+
+    def clean_close(self) -> None:
+        self._closing = True
+        self._is_active = False
+        self._is_dead = True
+        self._stop_anim_loop()
+        self._cancel_auto_collapse()
+        if self._error_reset_id is not None:
+            try:
+                GLib.source_remove(self._error_reset_id)
+            except Exception:
+                pass
+            self._error_reset_id = None
+        if not self._pwd_done_event.is_set():
+            self._pwd_done_event.set()
+        if threading.current_thread() != threading.main_thread():
+            GLib.idle_add(self._destroy_gtk_widgets)
+        else:
+            self._destroy_gtk_widgets()
 
     def dismiss_and_close(self) -> None:
         self.clean_close()
@@ -475,12 +556,19 @@ class LinuxNotchOverlayWindow(Gtk.Window):
             pass
         return None
 
-    def attach_to_screensaver(self, ss_xid: int, show: bool = False) -> None:
-        """Reparents overlay into the screensaver window."""
-        if not x11 or not _X11_DISP or is_wayland_session() or getattr(self, "_is_dead", False):
-            return
+    def attach_to_screensaver(self, ss_xid: int, show: bool = False) -> bool:
+        """Reparents overlay into the screensaver window only if still active."""
+        if (
+            not x11
+            or not _X11_DISP
+            or is_wayland_session()
+            or getattr(self, "_is_dead", False)
+            or getattr(self, "_closing", False)
+            or not getattr(self, "_is_active", False)
+        ):
+            return False
         if getattr(self, "_current_parent_xid", None) == ss_xid:
-            return
+            return False
         gdk_win = self.get_window()
         if not gdk_win:
             self.realize()
@@ -505,6 +593,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
                 self.reposition()
             except Exception as e:
                 print(f"[NotchOverlay] Error reparenting to screensaver: {e}")
+        return False
 
     def detach_from_screensaver(self) -> None:
         """Safely unmaps and hides overlay upon screen unlock."""
@@ -539,10 +628,14 @@ class LinuxNotchOverlayWindow(Gtk.Window):
     def show_card(self) -> None:
         self.begin_scanning()
 
-    def begin_scanning(self) -> None:
+    def begin_scanning(self) -> bool:
         """Smoothly reveals compact scanning overlay or shrinks back from password mode."""
+        if getattr(self, "_is_dead", False) or getattr(self, "_closing", False):
+            return False
         self._cancel_auto_collapse()
         self._is_active = True
+        self._phase_deadline = time.monotonic() + 12.0
+        AnimationAssets.ensure_idle(int(self.video_size))
         self.set_accept_focus(False)
         self.entry_wrapper.hide()
 
@@ -554,7 +647,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
 
         # If already actively scanning and visible, don't jerk position
         if self.phase == OverlayPhase.SCANNING and self.is_visible() and getattr(self, "_anim_running", False):
-            return
+            return False
 
         self.phase = OverlayPhase.SCANNING
         self.target_w = self.COMPACT_W
@@ -587,10 +680,14 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self.queue_draw()
         self._flush_updates()
         self._start_anim_loop()
+        return False
 
     def enter_password_mode(self, reason_text: str = "Unable to detect face") -> None:
         """Smoothly expands the pill into the 200x180 Figma password entry card."""
-        if getattr(self, "_is_dead", False):
+        if getattr(self, "_is_dead", False) or getattr(self, "_closing", False):
+            self._pwd_result = "cancelled"
+            if not self._pwd_done_event.is_set():
+                self._pwd_done_event.set()
             return
         self._cancel_auto_collapse()
         self._is_active = True
@@ -631,40 +728,65 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self.queue_draw()
         self._flush_updates()
         self._start_anim_loop()
+        return False
 
     def prompt_password(
         self,
         reason_text: str = "Unable to detect face",
-        target_name: str = ""
+        target_name: str = "",
+        timeout_seconds: float = 120.0,
     ) -> str:
         """
         Transitions overlay in-place to password entry mode and blocks cleanly until
         user submits valid password ('verified'), clicks lock to retry ('retry_face'),
-        or presses Escape / closes ('cancelled').
+        or presses Escape / closes / times out ('cancelled').
         """
-        if getattr(self, "_is_dead", False):
+        if getattr(self, "_is_dead", False) or getattr(self, "_closing", False):
             return "cancelled"
 
         self._pwd_done_event.clear()
         self._pwd_result = "cancelled"
+        self._pwd_failures = 0
+        self._pwd_target_name = target_name or "Protected Item"
+        self._pwd_cooldown_until = 0.0
+        deadline = time.monotonic() + max(5.0, float(timeout_seconds))
 
         if threading.current_thread() == threading.main_thread():
             self.enter_password_mode(reason_text=reason_text)
-            while not self._pwd_done_event.is_set() and not self._is_dead:
+            while (
+                not self._pwd_done_event.is_set()
+                and not self._is_dead
+                and not self._closing
+                and time.monotonic() < deadline
+            ):
                 while Gtk.events_pending():
                     Gtk.main_iteration_do(False)
                 time.sleep(0.012)
         else:
             GLib.idle_add(self.enter_password_mode, reason_text)
-            self._pwd_done_event.wait()
+            while (
+                not self._pwd_done_event.is_set()
+                and not self._is_dead
+                and not self._closing
+                and time.monotonic() < deadline
+            ):
+                self._pwd_done_event.wait(timeout=0.1)
+
+        if time.monotonic() >= deadline and not self._pwd_done_event.is_set():
+            self._pwd_result = "cancelled"
+            self.clean_close()
 
         return self._pwd_result
 
     def set_progress(self, progress: float, subtitle: Optional[str] = None) -> None:
         pass
 
-    def finish_success(self, auto_collapse_ms: int = 420) -> None:
+    def finish_success(self, auto_collapse_ms: int = 420) -> bool:
+        if getattr(self, "_is_dead", False) or getattr(self, "_closing", False):
+            return False
         self._cancel_auto_collapse()
+        self._phase_deadline = time.monotonic() + max(2.0, auto_collapse_ms / 1000.0 + 1.5)
+        AnimationAssets.ensure_unlock(int(self.video_size))
         self.set_accept_focus(False)
         self.entry_wrapper.hide()
         self.phase = OverlayPhase.SUCCESS
@@ -680,9 +802,14 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self._flush_updates()
         self._start_anim_loop()
         self._auto_collapse_id = GLib.timeout_add(auto_collapse_ms, self._auto_dismiss)
+        return False
 
-    def finish_failure(self, reason: str = "", title: str = "", auto_collapse_ms: int = 1600) -> None:
+    def finish_failure(self, reason: str = "", title: str = "", auto_collapse_ms: int = 1600) -> bool:
+        if getattr(self, "_is_dead", False) or getattr(self, "_closing", False):
+            return False
         self._cancel_auto_collapse()
+        self._phase_deadline = time.monotonic() + max(2.5, auto_collapse_ms / 1000.0 + 1.5)
+        AnimationAssets.ensure_failure(int(self.video_size))
         self.set_accept_focus(False)
         self.entry_wrapper.hide()
         self.phase = OverlayPhase.FAILURE
@@ -698,6 +825,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self._flush_updates()
         self._start_anim_loop()
         self._auto_collapse_id = GLib.timeout_add(auto_collapse_ms, self._auto_dismiss)
+        return False
 
     def _auto_dismiss(self) -> bool:
         self._auto_collapse_id = None
@@ -729,22 +857,44 @@ class LinuxNotchOverlayWindow(Gtk.Window):
     def _on_password_submit(self, widget) -> None:
         if self.phase != OverlayPhase.PASSWORD_ENTRY:
             return
+        now_m = time.monotonic()
+        if now_m < getattr(self, "_pwd_cooldown_until", 0.0):
+            self.shake_decay = 0.7
+            self.queue_draw()
+            return
         pwd = self.pwd_entry.get_text()
         if not pwd:
             return
+
+        policy = BlinkSettings.load().effective_security_policy()
+        target_label = getattr(self, "_pwd_target_name", "Protected Item")
+        max_failures = int(policy.get("max_password_failures", 5))
+        cooldown_s = float(policy.get("password_cooldown_seconds", 0.35))
 
         if _verify_unlock_password(pwd):
             self._pwd_result = "verified"
             self.set_accept_focus(False)
             self.pwd_entry.set_text("")
             self.entry_wrapper.hide()
+            log_security_event("PASSWORD_VERIFIED", target_label)
             self._pwd_done_event.set()
             self.finish_success(auto_collapse_ms=320)
         else:
-            self._status_text = "Incorrect password"
+            self._pwd_failures = getattr(self, "_pwd_failures", 0) + 1
+            self.pwd_entry.set_text("")
+            log_security_event("PASSWORD_FAILED", f"{target_label} (attempt {self._pwd_failures}/{max_failures})")
+            if self._pwd_failures >= max_failures:
+                self._pwd_result = "cancelled"
+                self.set_accept_focus(False)
+                self.entry_wrapper.hide()
+                self._pwd_done_event.set()
+                self.finish_failure("Too many wrong passwords", "Access Denied", auto_collapse_ms=1100)
+                return
+
+            self._pwd_cooldown_until = time.monotonic() + (cooldown_s * self._pwd_failures)
+            self._status_text = f"Incorrect ({max_failures - self._pwd_failures} left)"
             self._status_is_error = True
             self.shake_decay = 1.0
-            self.pwd_entry.set_text("")
             self._focus_password_entry()
             self.queue_draw()
             if self._error_reset_id is not None:
@@ -767,13 +917,13 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         return False
 
     def _on_entry_key_press(self, widget, event) -> bool:
-        if self.phase != OverlayPhase.PASSWORD_ENTRY:
-            return False
         if event.keyval == Gdk.KEY_Escape:
             self._pwd_result = "cancelled"
             self._pwd_done_event.set()
             self.clean_close()
             return True
+        if self.phase != OverlayPhase.PASSWORD_ENTRY:
+            return False
         # Ctrl+R retries Face ID scan smoothly
         if (event.state & Gdk.ModifierType.CONTROL_MASK) and event.keyval in (Gdk.KEY_r, Gdk.KEY_R):
             self._trigger_face_retry_from_password()
@@ -787,8 +937,14 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self._pwd_done_event.set()
 
     def _on_anim_frame(self) -> bool:
-        if getattr(self, "_is_dead", False) or not getattr(self, "_anim_running", False):
+        if getattr(self, "_is_dead", False) or getattr(self, "_closing", False) or not getattr(self, "_anim_running", False):
             self._anim_running = False
+            return False
+        # Hard watchdog prevents scanning/result animations from ever freezing on screen
+        phase_dl = getattr(self, "_phase_deadline", 0.0)
+        if self.phase != OverlayPhase.PASSWORD_ENTRY and phase_dl > 0.0 and time.monotonic() >= phase_dl:
+            self._anim_running = False
+            self.clean_close()
             return False
         if not self._is_allowed_to_show() or not self.is_visible() or self.phase == OverlayPhase.CLOSED:
             self._anim_running = False
@@ -861,14 +1017,15 @@ class LinuxNotchOverlayWindow(Gtk.Window):
             elif pos_dirty:
                 self.reposition()
 
-            # 5. Advance active animation frame index
-            if self.phase == OverlayPhase.SCANNING:
+            # 5. Advance active animation frame index smoothly (~30fps video cadence in 60Hz tick)
+            self._anim_step_counter = (getattr(self, "_anim_step_counter", 0) + 1) % 3
+            if self.phase == OverlayPhase.SCANNING and self._anim_step_counter == 0:
                 if AnimationAssets.idle_surfaces:
                     self.idle_frame_idx = (self.idle_frame_idx + 1) % len(AnimationAssets.idle_surfaces)
-            elif self.phase == OverlayPhase.SUCCESS:
+            elif self.phase == OverlayPhase.SUCCESS and self._anim_step_counter != 0:
                 if AnimationAssets.unlock_surfaces and self.unlock_frame_idx < len(AnimationAssets.unlock_surfaces) - 1:
                     self.unlock_frame_idx += 1
-            elif self.phase == OverlayPhase.FAILURE:
+            elif self.phase == OverlayPhase.FAILURE and self._anim_step_counter != 0:
                 if AnimationAssets.failure_surfaces and self.failure_frame_idx < len(AnimationAssets.failure_surfaces) - 1:
                     self.failure_frame_idx += 1
 

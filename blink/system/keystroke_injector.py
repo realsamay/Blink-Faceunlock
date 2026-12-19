@@ -88,7 +88,8 @@ class LinuxKeystrokeInjector:
                 all_keys.update([
                     ecodes.KEY_LEFTSHIFT, ecodes.KEY_LEFTCTRL, ecodes.KEY_LEFTALT,
                     ecodes.KEY_A, ecodes.KEY_BACKSPACE, ecodes.KEY_DELETE,
-                    ecodes.KEY_ENTER, ecodes.KEY_SPACE, ecodes.KEY_END
+                    ecodes.KEY_ENTER, ecodes.KEY_SPACE, ecodes.KEY_END,
+                    ecodes.KEY_LEFT, ecodes.KEY_F5,
                 ])
                 cap = {ecodes.EV_KEY: list(all_keys)}
                 cls._cached_ui = evdev.UInput(cap, name="blink-virtual-keyboard")
@@ -103,6 +104,34 @@ class LinuxKeystrokeInjector:
         def _bg_init():
             cls.get_uinput()
         threading.Thread(target=_bg_init, daemon=True, name="BlinkUInputWarmup").start()
+
+    @classmethod
+    def send_key(cls, key_name: str, alt: bool = False) -> bool:
+        """Emits a navigation/refresh key (e.g., Alt+Left or F5) cleanly via persistent UInput."""
+        key_map = {"left": ecodes.KEY_LEFT, "f5": ecodes.KEY_F5}
+        keycode = key_map.get(key_name.lower())
+        if keycode is None:
+            return False
+        ui = cls.get_uinput()
+        if not ui:
+            return False
+        try:
+            if alt:
+                ui.write(ecodes.EV_KEY, ecodes.KEY_LEFTALT, 1)
+                ui.syn()
+                time.sleep(0.008)
+            ui.write(ecodes.EV_KEY, keycode, 1)
+            ui.syn()
+            time.sleep(0.012)
+            ui.write(ecodes.EV_KEY, keycode, 0)
+            ui.syn()
+            if alt:
+                time.sleep(0.008)
+                ui.write(ecodes.EV_KEY, ecodes.KEY_LEFTALT, 0)
+                ui.syn()
+            return True
+        except Exception:
+            return False
 
     @classmethod
     def wake_screen(cls) -> bool:

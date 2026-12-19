@@ -6,7 +6,7 @@ PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BUILD_DIR="${PROJECT_ROOT}/build/deb"
 CACHE_DIR="${PROJECT_ROOT}/build/cache"
 DIST_DIR="${PROJECT_ROOT}/dist"
-VERSION="2.2.13"
+VERSION="$(sed -n 's/^__version__ = "\([^"]*\)"/\1/p' "${PROJECT_ROOT}/blink/__init__.py")"
 PKG_NAME="blink_${VERSION}_amd64"
 STAGE_DIR="${BUILD_DIR}/${PKG_NAME}"
 
@@ -94,6 +94,7 @@ find "${BUNDLED_PY_DIR}" -name "*.a" -delete 2>/dev/null || true
 # 2. Copy Blink core application code
 echo "[*] Copying core application code..."
 cp -r "${PROJECT_ROOT}/blink" "${STAGE_DIR}/usr/lib/blink/"
+rm -rf "${STAGE_DIR}/usr/lib/blink/blink/apps"
 find "${STAGE_DIR}/usr/lib/blink/blink" -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 "${BUNDLED_PY}" -m compileall -q "${STAGE_DIR}/usr/lib/blink/blink"
 
@@ -174,6 +175,7 @@ PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XAU
 ExecStart=/usr/bin/blink daemon
 Restart=on-failure
 RestartSec=2
+TimeoutStopSec=3
 
 [Install]
 WantedBy=graphical-session.target
@@ -183,6 +185,38 @@ chmod 0644 "${STAGE_DIR}/usr/lib/systemd/user/blink.service"
 # 6b. Install Nemo Actions & MIME Associations for Blink Lock
 echo "[*] Installing file manager context actions and MIME types..."
 mkdir -p "${STAGE_DIR}/usr/share/nemo/actions"
+cat << 'EOF' > "${STAGE_DIR}/usr/share/nemo/actions/blink-action-check"
+#!/usr/bin/env bash
+mode="$1"; shift
+[ "$#" -gt 0 ] || exit 1
+for target in "$@"; do
+    locked=1
+    if [ -d "$target" ]; then
+        if [ -f "$target/.blink_payload.enc" ]; then
+            head=$(LC_ALL=C dd if="$target/.blink_payload.enc" bs=9 count=1 2>/dev/null)
+            [ "$head" = "BLINKLOCK" ] && locked=0
+        elif [ -d "$target/.blink_payload.enc" ]; then
+            locked=0
+        fi
+    elif [ -f "$target" ]; then
+        case "$target" in
+            *.blink|*.blinklock) locked=0 ;;
+            *)
+                head=$(LC_ALL=C dd if="$target" bs=9 count=1 2>/dev/null)
+                [ "$head" = "BLINKLOCK" ] && locked=0
+                ;;
+        esac
+    fi
+    if [ "$mode" = "--locked" ]; then
+        [ "$locked" -eq 0 ] || exit 1
+    else
+        [ "$locked" -eq 1 ] || exit 1
+    fi
+done
+exit 0
+EOF
+chmod 0755 "${STAGE_DIR}/usr/share/nemo/actions/blink-action-check"
+
 cat << 'EOF' > "${STAGE_DIR}/usr/share/nemo/actions/blink_lock.nemo_action"
 [Nemo Action]
 Active=true
@@ -192,6 +226,7 @@ Exec=/usr/bin/blink lock %F
 Icon-Name=blink
 Selection=notnone
 Extensions=any;
+Conditions=exec <blink-action-check --unlocked %F>;
 Quote=double
 EOF
 
@@ -201,9 +236,10 @@ Active=true
 Name=Unlock with Blink
 Comment=Authenticate with Face ID to decrypt this item
 Exec=/usr/bin/blink shield --path %F
-Icon-Name=blink
+Icon-Name=application-x-blink-lock
 Selection=notnone
 Extensions=any;
+Conditions=exec <blink-action-check --locked %F>;
 Quote=double
 EOF
 
@@ -219,17 +255,27 @@ Extensions=desktop;
 Quote=double
 EOF
 
-mkdir -p "${STAGE_DIR}/usr/share/mime/packages"
+mkdir -p "${STAGE_DIR}/usr/share/mime/packages" "${STAGE_DIR}/usr/share/icons/hicolor/scalable/mimetypes"
+cat << 'EOF' > "${STAGE_DIR}/usr/share/icons/hicolor/scalable/mimetypes/application-x-blink-lock.svg"
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="8" y="14" width="112" height="100" rx="22" fill="#14151a" stroke="#ff453a" stroke-opacity="0.45" stroke-width="3"/>
+  <path d="M8 36c0-12.15 9.85-22 22-22h20c5 0 8.5 2.5 11.5 6.5l4.5 6h34c11.05 0 20 8.95 20 20v-4H8V36z" fill="#ff453a" opacity="0.9"/>
+  <path d="M64 48c-9.94 0-18 8.06-18 18v7h-4.5c-3.59 0-6.5 2.91-6.5 6.5v22c0 3.59 2.91 6.5 6.5 6.5h45c3.59 0 6.5-2.91 6.5-6.5v-22c0-3.59-2.91-6.5-6.5-6.5H82v-7c0-9.94-8.06-18-18-18zm0 8c5.52 0 10 4.48 10 10v7H54v-7c0-5.52 4.48-10 10-10z" fill="#ffffff"/>
+  <circle cx="64" cy="90" r="4.5" fill="#ff453a"/>
+</svg>
+EOF
+
 cat << 'EOF' > "${STAGE_DIR}/usr/share/mime/packages/blink-lock.xml"
 <?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
     <mime-type type="application/x-blink-lock">
-        <comment>Blink Protected Container</comment>
+        <comment>Blink Protected Vault Container</comment>
         <magic priority="100">
             <match type="string" offset="0" value="BLINKLOCK"/>
         </magic>
-        <glob pattern="*.blinklock"/>
-        <icon name="blink"/>
+        <glob pattern="*.blink" weight="80"/>
+        <glob pattern="*.blinklock" weight="80"/>
+        <icon name="application-x-blink-lock"/>
     </mime-type>
 </mime-info>
 EOF
@@ -242,7 +288,7 @@ Name=Blink Unlock
 GenericName=Face ID Unlocker
 Comment=Unlock encrypted files and folders with Face ID
 Exec=/usr/bin/blink shield --path %f
-Icon=blink
+Icon=application-x-blink-lock
 Terminal=false
 MimeType=application/x-blink-lock;
 Categories=Utility;Security;
@@ -286,7 +332,7 @@ Installed-Size: ${INSTALLED_SIZE}
 Maintainer: Samay <realsamay@users.noreply.github.com>
 Depends: libc6 (>= 2.31), gir1.2-gtk-3.0, gir1.2-gdkpixbuf-2.0, libcairo2, libcairo-gobject2, libgirepository-1.0-1, librsvg2-common, libxss1, libx11-6, x11-utils, libevdev2, libpam0g
 Recommends: wmctrl
-Homepage: https://github.com/realsamay/Blink
+Homepage: https://github.com/realsamay/Blink-Faceunlock
 Description: Native Face ID & Biometric Screen Unlock for Linux
  Blink brings Apple-style biometric Face ID to Linux desktops with a
  self-contained Python 3.11 + OpenCV + ONNX Runtime environment bundled inside.
@@ -324,6 +370,19 @@ if [ -z "${TARGET_USERS}" ]; then
 fi
 for u in $TARGET_USERS; do
     usermod -aG input,video "$u" 2>/dev/null || true
+done
+
+# Remove duplicate user-level Nemo overrides/scripts so only /usr/share/nemo/actions entries show up
+for u in $TARGET_USERS; do
+    UHOME="$(getent passwd "$u" 2>/dev/null | cut -d: -f6 || true)"
+    if [ -n "${UHOME}" ] && [ -d "${UHOME}" ]; then
+        rm -f "${UHOME}/.local/share/nemo/actions/blink-action-check" \
+              "${UHOME}/.local/share/nemo/actions/blink_lock.nemo_action" \
+              "${UHOME}/.local/share/nemo/actions/blink_unlock.nemo_action" \
+              "${UHOME}/.local/share/nemo/actions/blink_lock_app.nemo_action" \
+              "${UHOME}/.local/share/nemo/scripts/Lock with Blink" \
+              "${UHOME}/.local/share/nemo/scripts/Unlock with Blink" 2>/dev/null || true
+    fi
 done
 
 # Globally enable user service preset and refresh active caller session if running

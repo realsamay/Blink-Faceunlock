@@ -1261,22 +1261,27 @@ class SettingsWindow(Gtk.Window):
         sw_wake = Gtk.Switch()
         sw_wake.set_active("on_wake" in self.settings.unlock_triggers)
         sw_wake.connect("notify::active", lambda w, p: self._on_trigger_switch("on_wake", w.get_active()))
-        self._add_inset_row(group_use, "Unlock on display wake", "Begins scanning when display turns on or laptop lid opens", sw_wake)
+        self._add_inset_row(group_use, "Unlock on lid open / wake", "Scans automatically when waking from sleep or opening the laptop lid", sw_wake)
 
         sw_lock = Gtk.Switch()
         sw_lock.set_active("on_lock" in self.settings.unlock_triggers)
         sw_lock.connect("notify::active", lambda w, p: self._on_trigger_switch("on_lock", w.get_active()))
-        self._add_inset_row(group_use, "Unlock on screen lock", "Scans face immediately upon locking", sw_lock)
+        self._add_inset_row(group_use, "Unlock on manual screen lock", "Leave off so intentional locks wait for Enter or Windows key", sw_lock)
+
+        sw_enter = Gtk.Switch()
+        sw_enter.set_active("on_enter" in self.settings.unlock_triggers)
+        sw_enter.connect("notify::active", lambda w, p: self._on_trigger_switch("on_enter", w.get_active()))
+        self._add_inset_row(group_use, "Unlock with Enter key", "First attempt on intentional lock; after any failure only Windows key retries", sw_enter)
 
         sw_space = Gtk.Switch()
         sw_space.set_active("on_windows_key" in self.settings.unlock_triggers or "on_space" in self.settings.unlock_triggers)
         sw_space.connect("notify::active", lambda w, p: self._on_trigger_switch("on_windows_key", w.get_active()))
-        self._add_inset_row(group_use, "Unlock with Windows key", "Press the Windows (Super) key at lock screen to wake up Face ID and scan", sw_space)
+        self._add_inset_row(group_use, "Unlock / retry with Windows key", "Press Windows (Super) key on lockscreen to trigger or retry Face ID", sw_space)
 
         sw_retry = Gtk.Switch()
         sw_retry.set_active(self.settings.auto_retry_once)
         sw_retry.connect("notify::active", lambda w, p: self._update_setting("auto_retry_once", w.get_active()))
-        self._add_inset_row(group_use, "Auto-retry scan once", "Retries automatically if face was not recognized on first attempt", sw_retry)
+        self._add_inset_row(group_use, "Auto-retry after failed scan", "Off recommended: press Windows key to retry after a failed scan", sw_retry)
 
         sw_anim = Gtk.Switch()
         sw_anim.set_active(self.settings.show_unlock_animation)
@@ -1515,9 +1520,25 @@ class SettingsWindow(Gtk.Window):
             "Items in the vault are encrypted with military-grade AES-256-GCM. Drag and drop any file or folder here to lock it, or right-click in your file manager."
         ), False, False, 0)
 
-        # 4. Section: Lock Preferences
-        page.pack_start(self._create_group_heading("Preferences & Shortcuts"), False, False, 0)
+        # 4. Section: Lock Preferences & Security Level
+        page.pack_start(self._create_group_heading("Security Level & Preferences"), False, False, 0)
         group_prefs = self._create_inset_group()
+
+        self.combo_security_level = Gtk.ComboBoxText()
+        self.combo_security_level.append("standard", "Standard (Balanced)")
+        self.combo_security_level.append("high", "High Security (106pt + Anti-Spoof)")
+        self.combo_security_level.append("maximum", "Maximum / Fortress (Strictest)")
+        cur_sec = getattr(self.settings, "security_level", "standard")
+        if cur_sec not in ("standard", "high", "maximum"):
+            cur_sec = "standard"
+        self.combo_security_level.set_active_id(cur_sec)
+        self.combo_security_level.connect("changed", self._on_security_level_changed)
+        self._add_inset_row(
+            group_prefs,
+            "Security level",
+            self._security_level_summary(cur_sec),
+            self.combo_security_level,
+        )
 
         combo_grace = Gtk.ComboBoxText()
         combo_grace.append("0", "Immediate (Always lock)")
@@ -1560,7 +1581,117 @@ class SettingsWindow(Gtk.Window):
         page.pack_start(group_prefs, False, False, 0)
         return scroll
 
+    def _verify_action_biometric(
+        self,
+        target_name: str,
+        target_icon: Optional[str] = None,
+        max_attempts: int = 2,
+        allow_password_fallback: bool = True,
+        require_enrolled: bool = True,
+    ) -> bool:
+        """Runs Dynamic Island Face ID verification (with password fallback) before sensitive UI actions."""
+        if getattr(self, "_auth_in_progress", False):
+            return False
+        self._auth_in_progress = True
+        self._stop_vision_pipeline()
+        try:
+            from blink.core.coordinator import FaceUnlockCoordinator
+            return FaceUnlockCoordinator.verify_biometric(
+                target_name=target_name,
+                target_icon=target_icon,
+                max_attempts=max_attempts,
+                allow_password_fallback=allow_password_fallback,
+                require_enrolled=require_enrolled,
+            )
+        finally:
+            self._auth_in_progress = False
+            if self._active_page in ("face_id", "camera", "diagnostics"):
+                self._start_vision_pipeline()
+
+    def _set_switch_silently(self, switch: Gtk.Switch, value: bool) -> None:
+        self._suppress_switch_verify = True
+        try:
+            switch.set_active(value)
+        finally:
+            self._suppress_switch_verify = False
+
+    @staticmethod
+    def _security_level_summary(level: str) -> str:
+        if level == "maximum":
+            return "Fortress: 0.73+ match, mandatory 106pt anti-spoof, 0s grace, lock on app switch, key wipe & audit log"
+        if level == "high":
+            return "High: 0.68+ match, mandatory 106pt anti-spoof, <=30s grace, auto re-lock on screen lock & audit log"
+        return "Standard: Balanced Face ID speed, light liveness, configurable grace period"
+
+    def _on_security_level_changed(self, combo: Gtk.ComboBoxText) -> None:
+        if getattr(self, "_suppress_switch_verify", False):
+            return
+        new_level = combo.get_active_id() or "standard"
+        old_level = getattr(self.settings, "security_level", "standard")
+        if new_level == old_level:
+            return
+        rank = {"standard": 0, "high": 1, "maximum": 2}
+        if rank.get(new_level, 0) < rank.get(old_level, 0):
+            if not self._verify_action_biometric(f"Lower Security to {new_level.title()}", max_attempts=2):
+                self._suppress_switch_verify = True
+                try:
+                    combo.set_active_id(old_level)
+                finally:
+                    self._suppress_switch_verify = False
+                return
+        self._update_setting("security_level", new_level, immediate=True)
+        from blink.core.config import log_security_event
+        log_security_event("SECURITY_LEVEL_CHANGED", f"{old_level} -> {new_level}")
+        # Update row description live cleanly
+        try:
+            row_box = combo.get_parent()
+            if row_box is not None:
+                v_box = row_box.get_children()[0]
+                lbl_desc = v_box.get_children()[1]
+                lbl_desc.set_text(self._security_level_summary(new_level))
+        except Exception:
+            pass
+
+    def _run_vault_job(self, worker_fn, on_success=None) -> None:
+        """Runs potentially large streaming vault encryption/decryption off the GTK thread so UI stays 60fps."""
+        if getattr(self, "_vault_busy", False):
+            self._show_error_dialog("Another vault encryption/decryption operation is currently running.")
+            return
+        self._vault_busy = True
+
+        def _bg():
+            err = None
+            res = None
+            try:
+                if hasattr(os, "nice"):
+                    try:
+                        os.nice(5)
+                    except OSError:
+                        pass
+                res = worker_fn()
+            except Exception as e:
+                err = e
+
+            def _done():
+                self._vault_busy = False
+                self._refresh_vault_rows()
+                if err is not None:
+                    self._show_error_dialog(str(err))
+                elif on_success is not None:
+                    on_success(res)
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_bg, daemon=True).start()
+
     def _on_lock_master_toggled(self, switch: Gtk.Switch, state: bool) -> bool:
+        if getattr(self, "_suppress_switch_verify", False):
+            return False
+        action = "Enable Blink Lock" if state else "Disable Blink Lock"
+        if not self._verify_action_biometric(action, max_attempts=2):
+            self._set_switch_silently(switch, not state)
+            return True
         self.lock_mgr.set_enabled(state)
         return False
 
@@ -1585,7 +1716,8 @@ class SettingsWindow(Gtk.Window):
         if not uris:
             return
         from urllib.parse import unquote, urlparse
-        changed = False
+        to_unlock = []
+        to_lock = []
         for uri in uris:
             try:
                 parsed = urlparse(uri)
@@ -1595,22 +1727,28 @@ class SettingsWindow(Gtk.Window):
                 if not path_str or not os.path.exists(path_str):
                     continue
                 if self.lock_mgr.is_path_locked(path_str):
-                    self._on_unlock_vault_item({"locked_path": path_str, "name": Path(path_str).name})
+                    to_unlock.append(path_str)
                 else:
-                    self.lock_mgr.lock_path(path_str)
-                    changed = True
+                    to_lock.append(path_str)
             except Exception as e:
                 self._show_error_dialog(f"Failed processing dropped item:\n{e}")
-        if changed:
-            self._refresh_vault_rows()
+
+        if to_lock:
+            label = f"Lock {Path(to_lock[0]).name}" if len(to_lock) == 1 else f"Lock {len(to_lock)} Vault Items"
+            if self._verify_action_biometric(label, max_attempts=2):
+                def _lock_batch():
+                    for path_str in to_lock:
+                        self.lock_mgr.lock_path(path_str)
+                self._run_vault_job(_lock_batch)
+
+        for path_str in to_unlock:
+            self._on_unlock_vault_item({"locked_path": path_str, "name": Path(path_str).name})
 
     def _on_relock_recent_item(self, path_str: str) -> None:
-        try:
-            if os.path.exists(path_str) and not self.lock_mgr.is_path_locked(path_str):
-                self.lock_mgr.lock_path(path_str)
-        except Exception as e:
-            self._show_error_dialog(f"Failed to re-lock item:\n{e}")
-        self._refresh_vault_rows()
+        if os.path.exists(path_str) and not self.lock_mgr.is_path_locked(path_str):
+            if not self._verify_action_biometric(f"Re-Lock {Path(path_str).name}", max_attempts=2):
+                return
+            self._run_vault_job(lambda p=path_str: self.lock_mgr.lock_path(p))
 
     def _on_dismiss_recent_item(self, path_str: str) -> None:
         self.lock_mgr.dismiss_recent_unlocked(path_str)
@@ -1746,6 +1884,7 @@ class SettingsWindow(Gtk.Window):
         sw = Gtk.Switch()
         sw.set_valign(Gtk.Align.CENTER)
         sw.set_active(is_locked)
+        row._switch_widget = sw
         sw.connect("state-set", lambda s, state, r=row, a=app: self._on_app_switch_toggled(r, a, state))
         h_box.pack_start(sw, False, False, 0)
 
@@ -1766,10 +1905,22 @@ class SettingsWindow(Gtk.Window):
         return Gtk.Image.new_from_icon_name("application-x-executable", Gtk.IconSize.DND)
 
     def _on_app_switch_toggled(self, row: Gtk.ListBoxRow, app: Dict[str, Any], state: bool) -> bool:
-        row._is_locked = state
+        if getattr(self, "_suppress_switch_verify", False):
+            return False
+
         app_key = app.get("key", "").lower()
         app_name = app.get("name", "Application")
         app_exe = app.get("exec", app_key)
+        app_icon = app.get("icon")
+
+        action_label = f"Lock {app_name}" if state else f"Unlock {app_name}"
+        if not self._verify_action_biometric(action_label, target_icon=app_icon, max_attempts=2):
+            sw = getattr(row, "_switch_widget", None)
+            if sw is not None:
+                self._set_switch_silently(sw, not state)
+            return True
+
+        row._is_locked = state
 
         if state:
             self.lock_mgr.add_locked_app(app_name, app_key, app_exe)
@@ -1925,11 +2076,9 @@ class SettingsWindow(Gtk.Window):
             selected = chooser.get_filename()
             chooser.destroy()
             if selected:
-                try:
-                    self.lock_mgr.lock_path(selected)
-                    self._refresh_vault_rows()
-                except Exception as e:
-                    self._show_error_dialog(f"Failed to lock folder:\n{e}")
+                if not self._verify_action_biometric(f"Lock {Path(selected).name}", max_attempts=2):
+                    return
+                self._run_vault_job(lambda p=selected: self.lock_mgr.lock_path(p))
         else:
             chooser.destroy()
 
@@ -1947,45 +2096,54 @@ class SettingsWindow(Gtk.Window):
             selected = chooser.get_filename()
             chooser.destroy()
             if selected:
-                try:
-                    self.lock_mgr.lock_path(selected)
-                    self._refresh_vault_rows()
-                except Exception as e:
-                    self._show_error_dialog(f"Failed to lock file:\n{e}")
+                if not self._verify_action_biometric(f"Lock {Path(selected).name}", max_attempts=2):
+                    return
+                self._run_vault_job(lambda p=selected: self.lock_mgr.lock_path(p))
         else:
             chooser.destroy()
 
     def _on_unlock_vault_item(self, item_record: Dict[str, Any]) -> None:
         locked_path = item_record.get("locked_path", "")
-        item_name = item_record.get("name", "Item")
+        item_name = item_record.get("name", Path(locked_path).name or "Item")
+        if not self._verify_action_biometric(item_name, max_attempts=2):
+            return
 
-        # Temporarily pause background vision worker during scan
-        if self._camera_timer is not None:
-            GLib.source_remove(self._camera_timer)
-            self._camera_timer = None
-        if self.vision_worker is not None:
-            self.vision_worker.stop_worker()
+        def _after(restored_path):
+            if restored_path:
+                subprocess.Popen(
+                    ["gio", "open", str(restored_path)],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
 
-        # Launch shield subprocess for isolated biometric verification
-        main_py = Path(__file__).resolve().parent.parent / "main.py"
-        bin_path = shutil.which("blink")
-        if bin_path and os.path.exists(bin_path):
-            cmd = [bin_path, "shield", "--path", locked_path]
-        else:
-            cmd = [sys.executable, str(main_py), "shield", "--path", locked_path]
-
-        subprocess.run(cmd)
-        self._refresh_vault_rows()
-
-        if self._active_page in ("face_id", "camera", "diagnostics"):
-            self._start_vision_pipeline()
+        self._run_vault_job(lambda lp=locked_path: self.lock_mgr.unlock_path(lp), on_success=_after)
 
     def _on_delete_vault_item(self, item_record: Dict[str, Any]) -> None:
         it_id = item_record.get("id")
-        data = self.lock_mgr._load_raw()
-        data["locked_items"] = [x for x in data.get("locked_items", []) if x.get("id") != it_id]
-        self.lock_mgr._save_raw(data)
-        self._refresh_vault_rows()
+        item_name = item_record.get("name", "Item")
+        if not self._verify_action_biometric(f"Remove Lock: {item_name}", max_attempts=2):
+            return
+
+        locked_path = item_record.get("locked_path", "")
+        orig_path = item_record.get("original_path", "")
+        target_path = locked_path if (locked_path and os.path.exists(locked_path)) else orig_path
+
+        def _remove_and_unlock():
+            if target_path and os.path.exists(target_path):
+                if self.lock_mgr.is_path_locked(target_path):
+                    restored = self.lock_mgr.unlock_path(target_path)
+                    self.lock_mgr.dismiss_recent_unlocked(str(restored))
+                elif os.path.isdir(target_path):
+                    from blink.core.lock_manager import remove_folder_red_styling
+                    remove_folder_red_styling(target_path)
+            data = self.lock_mgr._load_raw()
+            filtered = [x for x in data.get("locked_items", []) if x.get("id") != it_id]
+            if len(filtered) != len(data.get("locked_items", [])):
+                data["locked_items"] = filtered
+                self.lock_mgr._save_raw(data)
+
+        self._run_vault_job(_remove_and_unlock)
 
     def _show_error_dialog(self, message: str) -> None:
         d = Gtk.MessageDialog(
@@ -2294,8 +2452,8 @@ class SettingsWindow(Gtk.Window):
 
         btn_git = Gtk.Button(label="View on GitHub")
         btn_git.get_style_context().add_class("btn-macos")
-        btn_git.connect("clicked", lambda b: subprocess.Popen(["xdg-open", "https://github.com/realsamay/Blink"]))
-        self._add_inset_row(group_links, "Source code", "github.com/realsamay/Blink", btn_git, is_last=True)
+        btn_git.connect("clicked", lambda b: subprocess.Popen(["xdg-open", "https://github.com/realsamay/Blink-Faceunlock"]))
+        self._add_inset_row(group_links, "Source code", "github.com/realsamay/Blink-Faceunlock", btn_git, is_last=True)
 
         page.pack_start(group_links, False, False, 0)
 
@@ -2651,10 +2809,12 @@ class SettingsWindow(Gtk.Window):
             print(f"[SettingsWindow] Permission setup failed: {e}")
 
     def _on_toggle_face_unlock(self, switch, gparam):
+        if getattr(self, "_suppress_switch_verify", False):
+            return
         has_faces = bool(SecureFaceStore.load_identities())
         active = switch.get_active()
         if active and not has_faces:
-            switch.set_active(False)
+            self._set_switch_silently(switch, False)
             dialog = Gtk.MessageDialog(
                 transient_for=self,
                 flags=Gtk.DialogFlags.MODAL,
@@ -2666,6 +2826,10 @@ class SettingsWindow(Gtk.Window):
             dialog.run()
             dialog.destroy()
             return
+        if not active and has_faces:
+            if not self._verify_action_biometric("Disable Face Unlock", max_attempts=2):
+                self._set_switch_silently(switch, True)
+                return
 
         self._update_setting("is_face_unlock_enabled", active, immediate=active)
         self._refresh_readiness_group()
@@ -2811,13 +2975,15 @@ class SettingsWindow(Gtk.Window):
         dialog.destroy()
 
         if resp == Gtk.ResponseType.YES:
+            if not self._verify_action_biometric("Delete Face Profile", max_attempts=2):
+                return
             identities = SecureFaceStore.load_identities()
             identities = [ident for ident in identities if ident["id"] != ident_id]
             SecureFaceStore.save_identities(identities)
             self._refresh_profiles_row()
 
             if not identities:
-                self.sw_master.set_active(False)
+                self._set_switch_silently(self.sw_master, False)
                 self._update_setting("is_face_unlock_enabled", False)
                 if hasattr(self, "lbl_hero_status"):
                     self.lbl_hero_status.set_text("● Disabled")
@@ -2845,6 +3011,10 @@ class SettingsWindow(Gtk.Window):
         threading.Thread(target=_resume, daemon=True).start()
 
     def _start_enrollment_wizard(self, button) -> None:
+        if SecureFaceStore.load_identities():
+            if not self._verify_action_biometric("Enroll Additional Face", max_attempts=2):
+                return
+
         # Pause background vision worker and timer without tearing down the hardware camera
         if self._camera_timer is not None:
             GLib.source_remove(self._camera_timer)
@@ -2861,7 +3031,7 @@ class SettingsWindow(Gtk.Window):
 
         identities = SecureFaceStore.load_identities()
         if identities and not self.settings.is_face_unlock_enabled:
-            self.sw_master.set_active(True)
+            self._set_switch_silently(self.sw_master, True)
             self._update_setting("is_face_unlock_enabled", True, immediate=True)
             if hasattr(self, "lbl_hero_status"):
                 self.lbl_hero_status.set_text("● Active (Works immediately)")

@@ -22,7 +22,7 @@ from typing import Any, Callable, Dict, Optional, Tuple
 from blink import __version__ as CURRENT_VERSION
 
 IS_WINDOWS = platform.system() == "Windows"
-GITHUB_REPO = "realsamay/Blink"
+GITHUB_REPO = "realsamay/Blink-Faceunlock"
 GITHUB_API_LATEST = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 DOWNLOAD_CACHE_DIR = Path(tempfile.gettempdir()) / "blink_updates"
 

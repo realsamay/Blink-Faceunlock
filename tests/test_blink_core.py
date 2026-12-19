@@ -51,6 +51,9 @@ class CryptoAndVaultTests(unittest.TestCase):
             vault_dir.mkdir()
             (vault_dir / "note.txt").write_text("top-secret-42", encoding="utf-8")
 
+            secret_file = tmp_path / "report.pdf"
+            secret_file.write_bytes(b"%PDF-1.7-secret-data")
+
             big_file = tmp_path / "huge.bin"
             big_file.write_bytes(b"x")
 
@@ -64,28 +67,141 @@ class CryptoAndVaultTests(unittest.TestCase):
                 lock_manager,
                 CONFIG_DIR=cfg_dir,
                 LOCK_STORE_FILE=cfg_dir / "locked_items.json",
+            ), mock.patch.object(
+                lock_manager.BlinkLockManager,
+                "ensure_linux_mime_handler",
             ), mock.patch("blink.core.lock_manager.subprocess.Popen"), \
                mock.patch("blink.core.lock_manager.subprocess.run"):
                 lock_manager.BlinkLockManager._instance = None
                 mgr = lock_manager.BlinkLockManager.get_instance()
-                mgr.lock_path(vault_dir)
-                self.assertTrue(mgr.is_path_locked(vault_dir))
-                self.assertFalse((vault_dir / "note.txt").exists())
 
-                mgr.unlock_path(vault_dir)
+                # 1. Folder locks in-place as red folder + hidden .blink_payload.enc (stays in folder sort order)
+                rec = mgr.lock_path(vault_dir)
+                locked_dir_pkg = Path(rec["locked_path"])
+                payload_file = vault_dir / lock_manager.FOLDER_PAYLOAD_FILE
+                self.assertEqual(locked_dir_pkg, vault_dir)
+                self.assertTrue(vault_dir.is_dir())
+                self.assertTrue(payload_file.is_file())
+                self.assertFalse((vault_dir / "note.txt").exists())
+                self.assertFalse((vault_dir / lock_manager.FOLDER_LAUNCHER_NAME).exists())
+                self.assertTrue(mgr.is_path_locked(vault_dir))
+                self.assertEqual(stat.S_IMODE(payload_file.stat().st_mode), 0o600)
+
+                restored_dir = Path(mgr.unlock_path(vault_dir))
+                self.assertEqual(restored_dir, vault_dir)
+                self.assertFalse(payload_file.exists())
                 self.assertFalse(mgr.is_path_locked(vault_dir))
                 self.assertEqual((vault_dir / "note.txt").read_text(encoding="utf-8"), "top-secret-42")
+
+                # 2. File locks into report.pdf.blink (never hijacked by PDF viewer) and restores original name
+                frec = mgr.lock_path(secret_file)
+                locked_file_pkg = Path(frec["locked_path"])
+                self.assertEqual(locked_file_pkg, tmp_path / "report.pdf.blink")
+                self.assertFalse(secret_file.exists())
+                self.assertTrue(mgr.is_path_locked(locked_file_pkg))
+
+                restored_file = Path(mgr.unlock_path(locked_file_pkg))
+                self.assertEqual(restored_file, secret_file)
+                self.assertFalse(locked_file_pkg.exists())
+                self.assertEqual(secret_file.read_bytes(), b"%PDF-1.7-secret-data")
 
                 mode = stat.S_IMODE((cfg_dir / "locked_items.json").stat().st_mode)
                 self.assertEqual(mode, 0o600)
 
-                fake_stat = mock.Mock(st_size=600 * 1024 * 1024, st_mode=stat.S_IFREG | 0o644)
-                orig_stat = Path.stat
-                def _stat(self_p, *a, **kw):
-                    return fake_stat if self_p == big_file else orig_stat(self_p, *a, **kw)
-                with mock.patch.object(Path, "stat", _stat):
+                # 3. Multi-chunk v3 streaming roundtrip (no 512MB limit) + truncation tamper rejection
+                multi_file = tmp_path / "large_stream.bin"
+                raw_pattern = os.urandom(200_000)
+                multi_file.write_bytes(raw_pattern)
+                with mock.patch.object(lock_manager, "CHUNK_SIZE", 65536):
+                    mrec = mgr.lock_path(multi_file)
+                    mpkg = Path(mrec["locked_path"])
+                    self.assertTrue(mpkg.read_bytes().startswith(lock_manager.MAGIC_HEADER_V3))
+                    restored_multi = Path(mgr.unlock_path(mpkg))
+                    self.assertEqual(restored_multi.read_bytes(), raw_pattern)
+
+                    # Re-lock and verify truncating EOF sentinel rejects tampering cleanly
+                    mgr.lock_path(multi_file)
+                    mpkg.write_bytes(mpkg.read_bytes()[:-16])
+                    with self.assertRaises(PermissionError):
+                        mgr.unlock_path(mpkg)
+                    mpkg.unlink()
+
+                # 4. Pre-flight disk space guard blocks lock before writing if disk full
+                with mock.patch("blink.core.lock_manager.shutil.disk_usage", return_value=mock.Mock(free=1024)):
                     with self.assertRaises(ValueError):
                         mgr.lock_path(big_file)
+
+    def test_vault_legacy_dir_unlock_and_overlay_close_no_hang(self):
+        import json
+        import tarfile
+        import io
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from blink.core import crypto, lock_manager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_dir = tmp_path / "cfg"
+            legacy_dir = tmp_path / "legacy_secret"
+            legacy_dir.mkdir()
+
+            with mock.patch.multiple(
+                crypto,
+                CONFIG_DIR=cfg_dir,
+                CREDENTIALS_FILE=cfg_dir / "credentials.enc",
+                FACES_FILE=cfg_dir / "faces.enc",
+                SALT_FILE=cfg_dir / "salt.bin",
+            ), mock.patch.multiple(
+                lock_manager,
+                CONFIG_DIR=cfg_dir,
+                LOCK_STORE_FILE=cfg_dir / "locked_items.json",
+            ), mock.patch("blink.core.lock_manager.subprocess.Popen"), \
+               mock.patch("blink.core.lock_manager.subprocess.run"):
+                crypto.SecureCredentialManager.save_password("secret-pw")
+                key = crypto.SecureCredentialManager.get_key()
+                buf = io.BytesIO()
+                inner = tmp_path / "inner.txt"
+                inner.write_text("legacy-payload", encoding="utf-8")
+                with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+                    tar.add(str(inner), arcname="inner.txt")
+                raw = buf.getvalue()
+                meta_b = json.dumps({"version": 2, "type": "folder", "name": "legacy_secret"}).encode("utf-8")
+                blob = len(meta_b).to_bytes(4, "big") + meta_b + raw
+                nonce = os.urandom(12)
+                ct = AESGCM(key).encrypt(nonce, blob, lock_manager.ASSOCIATED_DATA)
+                (legacy_dir / lock_manager.FOLDER_PAYLOAD_FILE).write_bytes(lock_manager.MAGIC_HEADER + nonce + ct)
+                (legacy_dir / lock_manager.FOLDER_LAUNCHER_NAME).write_text("[Desktop Entry]\n", encoding="utf-8")
+
+                lock_manager.BlinkLockManager._instance = None
+                mgr = lock_manager.BlinkLockManager.get_instance()
+                self.assertTrue(mgr.is_path_locked(legacy_dir))
+                restored = Path(mgr.unlock_path(legacy_dir / lock_manager.FOLDER_PAYLOAD_FILE))
+                self.assertEqual(restored, legacy_dir)
+                self.assertEqual((legacy_dir / "inner.txt").read_text(encoding="utf-8"), "legacy-payload")
+                self.assertFalse((legacy_dir / lock_manager.FOLDER_PAYLOAD_FILE).exists())
+                self.assertFalse((legacy_dir / lock_manager.FOLDER_LAUNCHER_NAME).exists())
+
+                # Verify stale directory named .blink_payload.enc restores children cleanly
+                broken_dir = tmp_path / "broken_dir"
+                stale_inner_dir = broken_dir / lock_manager.FOLDER_PAYLOAD_FILE
+                stale_inner_dir.mkdir(parents=True)
+                (stale_inner_dir / "rescued.png").write_bytes(b"PNGDATA")
+                (broken_dir / lock_manager.FOLDER_LAUNCHER_NAME).write_text("[Desktop Entry]\n", encoding="utf-8")
+                self.assertTrue(mgr.is_path_locked(broken_dir))
+                restored_broken = Path(mgr.unlock_path(broken_dir))
+                self.assertEqual(restored_broken, broken_dir)
+                self.assertEqual((broken_dir / "rescued.png").read_bytes(), b"PNGDATA")
+                self.assertFalse(stale_inner_dir.exists())
+                self.assertFalse((broken_dir / lock_manager.FOLDER_LAUNCHER_NAME).exists())
+
+        from blink.ui.notch_overlay import LinuxNotchOverlayWindow
+        import threading
+        dummy = LinuxNotchOverlayWindow.__new__(LinuxNotchOverlayWindow)
+        dummy._is_dead = True
+        dummy._closing = True
+        dummy._pwd_done_event = threading.Event()
+        dummy.enter_password_mode("test")
+        self.assertTrue(dummy._pwd_done_event.is_set())
+        self.assertEqual(dummy.prompt_password("test", timeout_seconds=5.0), "cancelled")
 
 
 class LockMonitorAndInjectionTests(unittest.TestCase):
@@ -116,6 +232,43 @@ class LockMonitorAndInjectionTests(unittest.TestCase):
                     self.assertTrue(mon.is_screen_actually_locked())
         finally:
             mon._xscreensaver_locked = orig_xs
+
+    def test_linux_lock_monitor_skips_unowned_dbus_and_cli_when_dbus_answers(self):
+        from blink.system import lock_monitor
+
+        mon = lock_monitor.LinuxLockMonitor
+        orig_xs = mon._xscreensaver_locked
+        orig_bus = mon._cached_session_bus
+        try:
+            mon._xscreensaver_locked = None
+            mon._cached_session_bus = None
+            requested = []
+
+            class FakeDBusDaemon:
+                def ListNames(self):
+                    return ["org.freedesktop.DBus", "org.cinnamon.ScreenSaver"]
+
+            class FakeScreensaver:
+                def GetActive(self):
+                    return False
+
+            class FakeBus:
+                def get(self, service, path):
+                    requested.append(service)
+                    if service == "org.freedesktop.DBus":
+                        return FakeDBusDaemon()
+                    return FakeScreensaver()
+
+            with mock.patch.object(lock_monitor.pydbus, "SessionBus", return_value=FakeBus()), \
+                 mock.patch.object(mon, "_get_logind_locked_hint", return_value=False), \
+                 mock.patch.object(lock_monitor.subprocess, "run") as mock_sub:
+                self.assertFalse(mon.is_screen_actually_locked())
+                self.assertNotIn("org.gnome.ScreenSaver", requested)
+                self.assertIn("org.cinnamon.ScreenSaver", requested)
+                mock_sub.assert_not_called()
+        finally:
+            mon._xscreensaver_locked = orig_xs
+            mon._cached_session_bus = orig_bus
 
     def test_windows_lock_monitor_deduplicates_state_transitions(self):
         from blink.system.lock_monitor_win import WindowsLockMonitor
@@ -191,6 +344,184 @@ class VisionLivenessUpdaterTests(unittest.TestCase):
         with mock.patch("blink.ui.settings_window.subprocess.run", side_effect=OSError("no sudo")), \
              mock.patch.dict(sys.modules, {"pam": None}):
             self.assertFalse(settings_window.verify_linux_password("nobody", "badpass"))
+
+    def test_folder_title_matching_and_no_fallback_gate(self):
+        from blink.core import lock_manager
+        from blink.core.coordinator import FaceUnlockCoordinator
+
+        with tempfile.TemporaryDirectory() as tmp:
+            locked_dir = Path(tmp) / "PrivateWork"
+            locked_dir.mkdir()
+            (locked_dir / lock_manager.FOLDER_PAYLOAD_FILE).write_bytes(b"stub")
+            records = [{"id": "1", "type": "folder", "name": "PrivateWork", "locked_path": str(locked_dir)}]
+
+            self.assertIsNotNone(lock_manager.AppLockWatcher._match_locked_folder_title("PrivateWork", records))
+            self.assertIsNotNone(lock_manager.AppLockWatcher._match_locked_folder_title("PrivateWork - File Browser", records))
+            self.assertIsNotNone(lock_manager.AppLockWatcher._match_locked_folder_title(str(locked_dir), records))
+            self.assertIsNone(lock_manager.AppLockWatcher._match_locked_folder_title("Downloads", records))
+
+        # Face-only mode (allow_password_fallback=False) denies cleanly without calling prompt_password
+        fake_overlay = mock.MagicMock()
+        fake_overlay._is_dead = False
+        fake_overlay._closing = False
+        coord = FaceUnlockCoordinator.__new__(FaceUnlockCoordinator)
+        coord.overlay = fake_overlay
+        coord.settings = mock.Mock(face_detection_seconds=1.5)
+        coord._run_on_ui = lambda fn, *a, **kw: fn(*a, **kw)
+        with mock.patch("blink.core.coordinator.IS_WINDOWS", False), \
+             mock.patch.object(coord, "authenticate_face", return_value=False) as m_auth:
+            ok = coord.authenticate_with_fallback(
+                target_name="Blink Settings",
+                max_attempts=2,
+                allow_password_fallback=False,
+            )
+            self.assertFalse(ok)
+            self.assertEqual(m_auth.call_count, 2)
+            fake_overlay.prompt_password.assert_not_called()
+            fake_overlay.finish_failure.assert_called_once()
+            fake_overlay.clean_close.assert_called_once()
+
+        # First-run Settings (require_enrolled=False, 0 identities) allows onboarding without lock-out
+        with mock.patch("blink.core.coordinator.SecureFaceStore.load_identities", return_value=[]):
+            self.assertTrue(
+                FaceUnlockCoordinator.verify_biometric("Blink Settings", require_enrolled=False)
+            )
+
+    def test_security_levels_and_lazy_landmark_loader(self):
+        from blink.core.config import BlinkSettings
+        from blink.vision.detector import FaceDetector
+
+        std = BlinkSettings(security_level="standard").effective_security_policy()
+        high = BlinkSettings(security_level="high").effective_security_policy()
+        maxp = BlinkSettings(security_level="maximum").effective_security_policy()
+
+        self.assertLess(std["min_match_threshold"], high["min_match_threshold"])
+        self.assertLess(high["min_match_threshold"], maxp["min_match_threshold"])
+        self.assertFalse(std["force_heavy_liveness"])
+        self.assertTrue(high["force_heavy_liveness"])
+        self.assertEqual(maxp["max_grace_seconds"], 0)
+        self.assertTrue(maxp["revoke_on_focus_loss"])
+        self.assertTrue(maxp["clear_key_after_op"])
+
+        det = FaceDetector()
+        self.assertIsNone(det.landmark_session)
+
+    def test_trigger_state_machine_and_debounce(self):
+        from blink.core.config import BlinkSettings
+        from blink.core.coordinator import FaceUnlockCoordinator
+
+        defaults = BlinkSettings()
+        self.assertEqual(defaults.unlock_triggers, ["on_wake", "on_windows_key", "on_enter"])
+        self.assertFalse(defaults.auto_retry_once)
+        self.assertGreaterEqual(defaults.face_detection_seconds, 4)
+
+        coord = FaceUnlockCoordinator(overlay=None, start_monitors=False, lazy_overlay=True)
+        self.assertIsNone(coord._detector)
+        self.assertIsNone(coord._embedder)
+        self.assertIsNone(coord._aligner)
+
+        settings = BlinkSettings(
+            is_face_unlock_enabled=True,
+            unlock_triggers=["on_wake", "on_windows_key", "on_enter"],
+            auto_retry_once=False,
+        )
+
+        with mock.patch("blink.core.coordinator.BlinkSettings.load", return_value=settings), \
+             mock.patch("blink.core.coordinator.IS_WINDOWS", False), \
+             mock.patch("blink.core.coordinator.LockMonitor.is_screen_actually_locked", return_value=True), \
+             mock.patch("blink.core.coordinator.KeystrokeInjector.warmup"), \
+             mock.patch.object(coord, "arm_and_scan") as m_arm, \
+             mock.patch.object(coord, "_wake_screensaver_dialog") as m_wake:
+            # Intentional lock stays silent when "on_lock" is not enabled
+            coord._handle_locked()
+            m_arm.assert_called_once_with(auto_scan=False)
+            m_wake.assert_not_called()
+
+            # Ignored triggers (mouse/idle) never wake Face ID
+            m_arm.reset_mock()
+            coord._handle_lockscreen_activity("mouse")
+            coord._handle_lockscreen_activity("idle")
+            m_arm.assert_not_called()
+
+            # Enter works once before first scan attempt
+            with mock.patch("blink.core.coordinator.time.monotonic", return_value=10.0):
+                coord._handle_lockscreen_activity("enter")
+            m_arm.assert_called_once_with(auto_scan=True, camera_wait_seconds=2.5)
+            m_wake.assert_not_called()
+
+            # Debounce blocks rapid double-fire within 0.6s
+            m_arm.reset_mock()
+            with mock.patch("blink.core.coordinator.time.monotonic", return_value=10.2):
+                coord._handle_lockscreen_activity("super")
+            m_arm.assert_not_called()
+
+            # After a failed/attempted scan (e.g. lid open), Enter is blocked but Super retries
+            coord._scan_attempted_for_lock = True
+            with mock.patch("blink.core.coordinator.time.monotonic", return_value=12.0):
+                coord._handle_lockscreen_activity("enter")
+            m_arm.assert_not_called()
+
+            with mock.patch("blink.core.coordinator.time.monotonic", return_value=12.5):
+                coord._handle_lockscreen_activity("super")
+            m_arm.assert_called_once_with(auto_scan=True, camera_wait_seconds=2.5)
+            m_wake.assert_called_once()
+
+    def test_lazy_models_idle_release_and_overlay_guard(self):
+        from blink.core.coordinator import FaceUnlockCoordinator
+        from blink.ui.notch_overlay import LinuxNotchOverlayWindow
+
+        coord = FaceUnlockCoordinator(overlay=None, start_monitors=False, lazy_overlay=True)
+        coord._detector = object()
+        coord._embedder = object()
+        coord._aligner = object()
+        with mock.patch("blink.ui.notch_overlay.AnimationAssets.release_all") as m_rel, \
+             mock.patch("blink.core.coordinator._trim_heap") as m_trim:
+            coord._release_idle_resources()
+            self.assertIsNone(coord._detector)
+            self.assertIsNone(coord._embedder)
+            self.assertIsNone(coord._aligner)
+            m_rel.assert_called_once()
+            m_trim.assert_called_once()
+
+        # attach_to_screensaver refuses inactive or closing overlays before touching X11
+        ov = LinuxNotchOverlayWindow.__new__(LinuxNotchOverlayWindow)
+        ov._is_dead = False
+        ov._closing = False
+        ov._is_active = False
+        ov._current_parent_xid = None
+        with mock.patch("blink.ui.notch_overlay.x11") as m_x11, \
+             mock.patch("blink.ui.notch_overlay._X11_DISP", 1), \
+             mock.patch("blink.ui.notch_overlay.is_wayland_session", return_value=False):
+            self.assertFalse(ov.attach_to_screensaver(0x1234))
+            m_x11.XReparentWindow.assert_not_called()
+            ov._is_active = True
+            ov._closing = True
+            self.assertFalse(ov.attach_to_screensaver(0x1234))
+            m_x11.XReparentWindow.assert_not_called()
+
+    def test_watcher_snapshot_cache_and_fast_lock_check(self):
+        from blink.core import lock_manager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "lock_store.json"
+            store.write_text('{"enabled": true, "locked_apps": [{"name": "A"}], "locked_items": []}')
+            fake_lm = mock.Mock()
+            fake_lm._load_raw.return_value = {"enabled": True, "locked_apps": [{"name": "A"}], "locked_items": []}
+            fake_coord = mock.Mock()
+            fake_coord.lock_monitor = mock.Mock(is_screen_locked=True)
+
+            watcher = lock_manager.AppLockWatcher(coordinator=fake_coord, lock_manager=fake_lm)
+            with mock.patch.object(lock_manager, "LOCK_STORE_FILE", store):
+                s1 = watcher._get_watcher_snapshot()
+                s2 = watcher._get_watcher_snapshot()
+                self.assertEqual(s1, s2)
+                self.assertEqual(fake_lm._load_raw.call_count, 1)
+
+            with mock.patch("blink.system.lock_monitor.LockMonitor.is_screen_actually_locked") as m_dbus:
+                self.assertTrue(watcher._is_screen_locked_fast())
+                fake_coord.lock_monitor.is_screen_locked = False
+                self.assertFalse(watcher._is_screen_locked_fast())
+                m_dbus.assert_not_called()
 
 
 if __name__ == "__main__":

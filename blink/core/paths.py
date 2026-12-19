@@ -15,7 +15,7 @@ from typing import Optional, List
 
 from blink.system.platform_info import IS_WINDOWS, get_config_dir
 
-GITHUB_RAW_BASE = "https://raw.githubusercontent.com/realsamay/Blink/main"
+GITHUB_RAW_BASE = "https://raw.githubusercontent.com/realsamay/Blink-Faceunlock/main"
 
 
 def get_model_path(filename: str, auto_download: bool = True) -> Path:

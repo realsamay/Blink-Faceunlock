@@ -11,6 +11,10 @@ import signal
 import subprocess
 from pathlib import Path
 
+# Keep OpenCV/ONNX/OpenBLAS thread pools lean so Blink never contends with heavy apps
+for _env_k in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ.setdefault(_env_k, "1")
+
 # Ensure project root is always in sys.path regardless of execution context
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
@@ -144,13 +148,8 @@ def run_daemon():
     lock = acquire_single_instance_lock()
     os_name = "Windows" if IS_WINDOWS else "Linux"
     print(f"[Blink] Starting Blink daemon for {os_name}...")
-    overlay = None
-    try:
-        from blink.ui.notch_overlay import NotchOverlayWindow
-        overlay = NotchOverlayWindow()
-    except Exception as e:
-        print(f"[Blink] Daemon running headless (no overlay window: {e})")
-    coordinator = FaceUnlockCoordinator(overlay=overlay)
+    # Overlay window is created lazily via ensure_overlay() when scanning starts (-16 MB idle RSS)
+    coordinator = FaceUnlockCoordinator(overlay=None, lazy_overlay=True)
     coordinator.start()
 
     if IS_WINDOWS:
@@ -172,24 +171,75 @@ def run_daemon():
 
         def handle_sigint(sig, frame):
             print("\n[Blink] Shutting down daemon...")
-            coordinator.stop()
-            if overlay is not None:
-                try:
-                    Gtk.main_quit()
-                except Exception:
-                    pass
+            try:
+                coordinator.stop()
+            except Exception:
+                pass
+            if Gtk is not None:
+                GLib.idle_add(Gtk.main_quit)
             if loop.is_running():
-                loop.quit()
+                GLib.idle_add(loop.quit)
 
         signal.signal(signal.SIGINT, handle_sigint)
         signal.signal(signal.SIGTERM, handle_sigint)
-        if overlay is not None:
+        if Gtk is not None:
             Gtk.main()
         else:
             loop.run()
 
 
+def _verify_cli_biometric(
+    target_name: str,
+    target_icon: Optional[str] = None,
+    max_attempts: int = 2,
+    allow_password_fallback: bool = True,
+    require_enrolled: bool = True,
+) -> bool:
+    from blink.core.config import BlinkSettings, try_daemon_verify
+
+    shield_lock = _acquire_shield_lock()
+    if shield_lock is False:
+        print("[Blink Shield] Another Face ID verification pill is already active.")
+        return False
+    try:
+        policy = BlinkSettings.load().effective_security_policy()
+        eff_attempts = min(int(max_attempts), int(policy.get("max_face_attempts", max_attempts)))
+        ipc_res = try_daemon_verify(
+            target_name=target_name,
+            target_icon=target_icon,
+            max_attempts=eff_attempts,
+            allow_password_fallback=allow_password_fallback,
+            require_enrolled=require_enrolled,
+        )
+        if ipc_res is not None:
+            return ipc_res
+
+        from blink.core.coordinator import FaceUnlockCoordinator
+        return FaceUnlockCoordinator.verify_biometric(
+            target_name=target_name,
+            target_icon=target_icon,
+            max_attempts=eff_attempts,
+            allow_password_fallback=allow_password_fallback,
+            require_enrolled=require_enrolled,
+        )
+    finally:
+        if shield_lock and shield_lock is not False:
+            try:
+                shield_lock.close()
+            except Exception:
+                pass
+
+
 def run_settings():
+    if not _verify_cli_biometric(
+        "Blink Settings",
+        max_attempts=3,
+        allow_password_fallback=True,
+        require_enrolled=False,
+    ):
+        print("[Blink] Verification cancelled or denied for Blink Settings.")
+        sys.exit(1)
+
     # Attempt to load native UI first
     if IS_WINDOWS:
         try:
@@ -306,22 +356,75 @@ def notify(title: str, message: str) -> None:
             pass
 
 
+def _acquire_vault_op_lock(target_path: Path):
+    """Prevents duplicate concurrent locks/unlocks if user rapid-clicks the same item."""
+    if IS_WINDOWS:
+        return None
+    import fcntl
+    import hashlib
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(str(target_path.resolve()).encode("utf-8", errors="ignore")).hexdigest()[:12]
+    lock_file = open(CONFIG_DIR / f"vaultop_{digest}.lock", "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock_file
+    except (IOError, BlockingIOError):
+        try:
+            lock_file.close()
+        except Exception:
+            pass
+        return False
+
+
 def run_lock_command(target_path: str) -> None:
-    from blink.core.lock_manager import BlinkLockManager
+    from blink.core.lock_manager import BlinkLockManager, _estimate_target_bytes
+    p = Path(target_path).resolve()
+    if not p.exists():
+        print(f"[Blink Lock] Path not found: {target_path}")
+        notify("Blink Lock Error", f"Target not found: {Path(target_path).name}")
+        return
+
     mgr = BlinkLockManager.get_instance()
+    op_lock = _acquire_vault_op_lock(p)
+    if op_lock is False:
+        print(f"[Blink Lock] Operation already running for '{p.name}'.")
+        notify("Blink Lock", f"Already encrypting/decrypting '{p.name}'…")
+        return
+
     try:
         # Smart toggle: if item is already locked, invoke shield unlock instead of failing
-        if mgr.is_path_locked(target_path):
-            print(f"[Blink Lock] '{Path(target_path).name}' is already locked — switching to Face ID unlock.")
-            run_shield_command(target_path=target_path)
+        if mgr.is_path_locked(p):
+            print(f"[Blink Lock] '{p.name}' is already locked — switching to Face ID unlock.")
+            run_shield_command(target_path=str(p))
             return
-        res = mgr.lock_path(target_path)
+        if not _verify_cli_biometric(f"Lock {p.name}", max_attempts=2):
+            print(f"[Blink Lock] Verification cancelled or denied for locking '{p.name}'.")
+            notify("Blink Lock", "Biometric verification required to lock item")
+            sys.exit(1)
+
+        est_bytes = _estimate_target_bytes(p)
+        if est_bytes >= 32 * 1024 * 1024:
+            mb = max(1, est_bytes // (1024 * 1024))
+            notify("Blink Lock", f"Encrypting '{p.name}' ({mb} MB) smoothly in background…")
+        if not IS_WINDOWS and hasattr(os, "nice"):
+            try:
+                os.nice(10)
+            except OSError:
+                pass
+
+        res = mgr.lock_path(p)
         msg = f"Locked: {res['name']} -> {Path(res['locked_path']).name}"
         print(f"[Blink Lock] {msg}")
         notify("Blink Lock", f"Successfully locked and encrypted {res['name']}")
     except Exception as e:
         print(f"[Blink Lock] Error locking '{target_path}': {e}")
         notify("Blink Lock Error", str(e))
+    finally:
+        if op_lock and op_lock is not False:
+            try:
+                op_lock.close()
+            except Exception:
+                pass
 
 
 def _unminimize_window(win_id: Optional[str]) -> None:
@@ -341,15 +444,37 @@ def _unminimize_window(win_id: Optional[str]) -> None:
         unminimize_x11_window(win_id)
 
 
+def _acquire_shield_lock():
+    """Prevents overlapping shield pills if a user rapid-clicks a protected item."""
+    if IS_WINDOWS:
+        return None
+    import fcntl
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    lock_file = open(CONFIG_DIR / "shield.lock", "w")
+    try:
+        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return lock_file
+    except (IOError, BlockingIOError):
+        try:
+            lock_file.close()
+        except Exception:
+            pass
+        return False
+
+
+def _pump_gtk_events() -> None:
+    if not IS_WINDOWS and Gtk is not None:
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+
+
 def run_shield_command(
     target_path: Optional[str] = None,
     app_key: Optional[str] = None,
     win_id: Optional[str] = None,
 ) -> None:
-    from blink.core.lock_manager import BlinkLockManager
+    from blink.core.lock_manager import BlinkLockManager, LOCKED_EXT, LEGACY_LOCKED_EXT, FOLDER_PAYLOAD_FILE
     from blink.core.app_discovery import get_app_info
-    from blink.core.coordinator import FaceUnlockCoordinator
-    from blink.ui.notch_overlay import NotchOverlayWindow
 
     mgr = BlinkLockManager.get_instance()
 
@@ -365,93 +490,70 @@ def run_shield_command(
         app_icon = info.get("icon")
 
         print(f"[Blink Shield] Presenting Face ID verification for '{app_name}'...")
-        if not IS_WINDOWS:
-            overlay = NotchOverlayWindow()
-            overlay._is_desktop_preview = True
-            coordinator = FaceUnlockCoordinator(overlay=overlay)
-            authenticated = coordinator.authenticate_with_fallback(
-                target_name=app_name,
-                target_icon=app_icon,
-                max_attempts=2
-            )
-        else:
-            from blink.ui.shield_window import BlinkShieldWindow
-            authenticated = BlinkShieldWindow.launch(
-                target_type="app",
-                target_name=app_name,
-                target_key=clean_key,
-                target_icon=app_icon,
-            )
-
+        authenticated = _verify_cli_biometric(app_name, target_icon=app_icon, max_attempts=2)
         if authenticated:
             print(f"[Blink Shield] Access granted for '{app_name}'.")
             mgr.grant_app_session_unlock(clean_key)
-            if not IS_WINDOWS and "overlay" in locals() and overlay:
-                overlay.clean_close()
-                while Gtk.events_pending():
-                    Gtk.main_iteration_do(False)
             _unminimize_window(win_id)
             sys.exit(0)
-        else:
-            print(f"[Blink Shield] Access denied or cancelled for '{app_name}'.")
-            sys.exit(1)
+        print(f"[Blink Shield] Access denied or cancelled for '{app_name}'.")
+        sys.exit(1)
 
     elif target_path:
         p = Path(target_path).resolve()
+        if p.name == FOLDER_PAYLOAD_FILE and p.parent.is_dir():
+            p = p.parent
         if not p.exists():
             print(f"[Blink Shield] Target not found: {target_path}")
             sys.exit(1)
 
-        meta = mgr.get_container_metadata(p)
-        if meta:
-            item_name = meta.get("name", p.name)
-            item_type = meta.get("type", "folder" if p.is_dir() else "file")
+        if p.name.endswith(LOCKED_EXT):
+            item_name = p.name[:-len(LOCKED_EXT)]
+            item_type = "item"
+        elif p.name.endswith(LEGACY_LOCKED_EXT):
+            item_name = p.name[:-len(LEGACY_LOCKED_EXT)]
+            item_type = "item"
+        elif p.is_dir():
+            item_name = p.name
+            item_type = "folder"
         else:
-            item_name = p.name[:-10] if p.name.endswith(".blinklock") else p.name
-            item_type = "folder" if p.is_dir() else "file"
+            item_name = p.name
+            item_type = "file"
 
         print(f"[Blink Shield] Presenting Face ID verification for {item_type} '{item_name}'...")
-        if not IS_WINDOWS:
-            overlay = NotchOverlayWindow()
-            overlay._is_desktop_preview = True
-            coordinator = FaceUnlockCoordinator(overlay=overlay)
-            authenticated = coordinator.authenticate_with_fallback(
-                target_name=item_name,
-                max_attempts=2
-            )
-        else:
-            from blink.ui.shield_window import BlinkShieldWindow
-            authenticated = BlinkShieldWindow.launch(
-                target_type=item_type,
-                target_name=item_name,
-                target_key=str(p),
-            )
-
-        if authenticated:
-            try:
-                restored = mgr.unlock_path(p)
-                print(f"[Blink Shield] Decrypted & restored {item_type}: {restored}")
-                if not IS_WINDOWS:
-                    if "overlay" in locals() and overlay:
-                        overlay.clean_close()
-                        while Gtk.events_pending():
-                            Gtk.main_iteration_do(False)
-                    subprocess.Popen(
-                        ["gio", "open", str(restored)],
-                        start_new_session=True,
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                    )
-                else:
-                    subprocess.run(["explorer.exe", f"/select,{restored}"], check=False)
-                notify("Blink Lock", f"Unlocked {item_name}")
-                sys.exit(0)
-            except Exception as e:
-                print(f"[Blink Shield] Error unlocking {p.name}: {e}")
-                notify("Blink Lock Error", str(e))
+        try:
+            authenticated = _verify_cli_biometric(item_name, max_attempts=2)
+            if not authenticated:
+                print(f"[Blink Shield] Access denied or cancelled for {item_type} '{item_name}'.")
                 sys.exit(1)
-        else:
-            print(f"[Blink Shield] Access denied or cancelled for {item_type} '{item_name}'.")
+
+            try:
+                fsize = p.stat().st_size if p.is_file() else sum(
+                    f.stat().st_size for f in p.glob(FOLDER_PAYLOAD_FILE) if f.is_file()
+                )
+                if fsize >= 32 * 1024 * 1024:
+                    notify("Blink Lock", f"Decrypting '{item_name}' ({max(1, fsize // (1024 * 1024))} MB)…")
+            except OSError:
+                pass
+
+            restored = mgr.unlock_path(p)
+            print(f"[Blink Shield] Decrypted & restored {item_type}: {restored}")
+            if not IS_WINDOWS:
+                subprocess.Popen(
+                    ["gio", "open", str(restored)],
+                    start_new_session=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                subprocess.run(["explorer.exe", f"/select,{restored}"], check=False)
+            notify("Blink Lock", f"Unlocked {item_name}")
+            sys.exit(0)
+        except SystemExit:
+            raise
+        except Exception as e:
+            print(f"[Blink Shield] Error unlocking {p.name}: {e}")
+            notify("Blink Lock Error", str(e))
             sys.exit(1)
     else:
         print("[Blink Shield] Missing --app or --path parameter.")
@@ -479,6 +581,10 @@ def run_lock_desktop_app(desktop_file_path: str) -> None:
         key = (wm_class or base_name).strip().lower()
 
         mgr = BlinkLockManager.get_instance()
+        if not _verify_cli_biometric(f"Lock {name}", max_attempts=2):
+            print(f"[Blink Lock] Verification cancelled or denied for locking '{name}'.")
+            notify("Blink Lock", "Biometric verification required to lock application")
+            sys.exit(1)
         ok = mgr.add_locked_app(name=name, key=key, exe=base_name)
         if ok:
             print(f"[Blink Lock] Successfully locked application '{name}' ({key}).")
@@ -837,6 +943,9 @@ def main():
         run_lock_desktop_app(args.desktop_file)
     elif args.command == "lock-app":
         from blink.core.lock_manager import BlinkLockManager
+        if not _verify_cli_biometric(f"Lock {args.app}", max_attempts=2):
+            print(f"[Blink Lock] Verification denied for locking '{args.app}'.")
+            sys.exit(1)
         mgr = BlinkLockManager.get_instance()
         ok = mgr.add_locked_app(args.app.capitalize(), args.app.lower())
         if ok:
@@ -845,6 +954,9 @@ def main():
             print(f"[Blink Lock] Application '{args.app}' is already locked.")
     elif args.command == "unlock-app":
         from blink.core.lock_manager import BlinkLockManager
+        if not _verify_cli_biometric(f"Unlock {args.app}", max_attempts=2):
+            print(f"[Blink Lock] Verification denied for unlocking '{args.app}'.")
+            sys.exit(1)
         mgr = BlinkLockManager.get_instance()
         ok = mgr.remove_locked_app(args.app.lower())
         if ok:

@@ -43,7 +43,7 @@ class FaceDetector:
         self.nms_threshold = nms_threshold
         self._current_input_size = (640, 480)
 
-        cv2.setNumThreads(2)
+        cv2.setNumThreads(1)
 
         yunet_path = get_model_path("face_detection_yunet.onnx")
         assert yunet_path.exists(), f"YuNet model missing at {yunet_path}"
@@ -56,10 +56,16 @@ class FaceDetector:
             top_k=5000,
         )
 
-        # 106-point landmark detector for liveness and geometry
+        # Defer loading 106-point landmark model until heavy liveness or UI requests it (-40 MB idle RSS)
         self.landmark_session: Optional[ort.InferenceSession] = None
-        landmarks_path = get_model_path("2d106det.onnx", auto_download=False)
-        if landmarks_path.exists():
+        self._landmarks_path = get_model_path("2d106det.onnx", auto_download=False)
+        self._landmarks_attempted = False
+
+    def _ensure_landmark_session(self) -> Optional[ort.InferenceSession]:
+        if self.landmark_session is not None or self._landmarks_attempted:
+            return self.landmark_session
+        self._landmarks_attempted = True
+        if self._landmarks_path.exists():
             try:
                 opts = ort.SessionOptions()
                 opts.intra_op_num_threads = 2
@@ -67,13 +73,15 @@ class FaceDetector:
                 opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
                 opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
                 opts.enable_cpu_mem_arena = False
+                opts.enable_mem_pattern = False
                 self.landmark_session = ort.InferenceSession(
-                    str(landmarks_path),
+                    str(self._landmarks_path),
                     sess_options=opts,
                     providers=["CPUExecutionProvider"]
                 )
             except Exception as e:
                 print(f"[FaceDetector] Could not load 106-landmark model: {e}")
+        return self.landmark_session
 
     def detect_faces(self, image: np.ndarray, compute_106_landmarks: bool = True) -> List[DetectedFace]:
         h, w = image.shape[:2]
@@ -129,8 +137,8 @@ class FaceDetector:
                 roll=float(roll),
             )
 
-            # Compute 106-point landmarks if requested
-            if compute_106_landmarks and self.landmark_session is not None:
+            # Compute 106-point landmarks only if explicitly requested
+            if compute_106_landmarks and self._ensure_landmark_session() is not None:
                 detected.landmarks_106pt = self._extract_106_landmarks(image, x, y, fw, fh)
 
             results.append(detected)

@@ -28,6 +28,7 @@ class CameraManager:
         self._current_frame: Optional[np.ndarray] = None
         self._frame_id: int = 0
         self.error_message: Optional[str] = None
+        self._lifecycle_lock = threading.RLock()
 
     @property
     def is_running(self) -> bool:
@@ -124,52 +125,58 @@ class CameraManager:
         return False
 
     def start(self, device_index: Optional[int] = None) -> bool:
-        if device_index is not None:
-            self.device_index = device_index
+        with self._lifecycle_lock:
+            if device_index is not None:
+                self.device_index = device_index
 
-        if self._running:
+            if self._running:
+                return True
+
+            self.error_message = None
+            available = self.list_devices()
+            if available and self.device_index not in available:
+                self.device_index = available[0]
+
+            backend = cv2.CAP_DSHOW if IS_WINDOWS else cv2.CAP_ANY
+            self._cap = cv2.VideoCapture(self.device_index, backend)
+            if not self._cap.isOpened():
+                if self.device_index != 0:
+                    print(f"[CameraManager] Camera index {self.device_index} failed to open. Falling back to device 0.")
+                    self.device_index = 0
+                    self._cap = cv2.VideoCapture(0, backend)
+                if not self._cap.isOpened():
+                    dev_str = f"index {self.device_index}" if IS_WINDOWS else f"/dev/video{self.device_index}"
+                    self.error_message = f"Could not open camera {dev_str}."
+                    print(f"[CameraManager] {self.error_message}")
+                    return False
+
+            # Request 640x480 at 30fps and minimize capture buffer lag
+            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+            self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+            self._cap.set(cv2.CAP_PROP_FPS, 30)
+
+            self._running = True
+            with self._lock:
+                self._current_frame = None
+                self._frame_id = 0
+            self._thread = threading.Thread(target=self._capture_loop, daemon=True, name="BlinkCameraWorker")
+            self._thread.start()
             return True
 
-        self.error_message = None
-        available = self.list_devices()
-        if available and self.device_index not in available:
-            self.device_index = available[0]
-
-        backend = cv2.CAP_DSHOW if IS_WINDOWS else cv2.CAP_ANY
-        self._cap = cv2.VideoCapture(self.device_index, backend)
-        if not self._cap.isOpened():
-            if self.device_index != 0:
-                print(f"[CameraManager] Camera index {self.device_index} failed to open. Falling back to device 0.")
-                self.device_index = 0
-                self._cap = cv2.VideoCapture(0, backend)
-            if not self._cap.isOpened():
-                dev_str = f"index {self.device_index}" if IS_WINDOWS else f"/dev/video{self.device_index}"
-                self.error_message = f"Could not open camera {dev_str}."
-                print(f"[CameraManager] {self.error_message}")
-                return False
-
-        # Request 640x480 at 30fps
-        self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-        self._cap.set(cv2.CAP_PROP_FPS, 30)
-
-        self._running = True
-        with self._lock:
-            self._current_frame = None
-            self._frame_id = 0
-        self._thread = threading.Thread(target=self._capture_loop, daemon=True, name="BlinkCameraWorker")
-        self._thread.start()
-        return True
-
     def stop(self) -> None:
-        self._running = False
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=1.0)
-        if self._cap:
-            self._cap.release()
-            self._cap = None
-        with self._lock:
-            self._current_frame = None
+        with self._lifecycle_lock:
+            self._running = False
+            if self._thread and self._thread.is_alive() and threading.current_thread() is not self._thread:
+                self._thread.join(timeout=1.0)
+            if self._cap:
+                try:
+                    self._cap.release()
+                except Exception:
+                    pass
+                self._cap = None
+            with self._lock:
+                self._current_frame = None
 
     def get_latest_frame(self) -> Optional[Tuple[int, np.ndarray]]:
         with self._lock:
@@ -200,4 +207,4 @@ class CameraManager:
                     self._reopen_internal()
                     consecutive_errors = 0
                 time.sleep(0.02)
-            time.sleep(0.01)  # Throttle to ~30-40 fps
+            time.sleep(0.025)  # Match 30fps sensor rate cleanly without excess CPU wakeups
