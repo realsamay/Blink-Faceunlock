@@ -57,6 +57,17 @@ else:
         x11.XSetInputFocus.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_ulong]
         x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
         x11.XDefaultRootWindow.restype = ctypes.c_ulong
+        x11.XTranslateCoordinates.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_ulong),
+        ]
+        x11.XTranslateCoordinates.restype = ctypes.c_int
         x11.XFlush.argtypes = [ctypes.c_void_p]
         x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
         _X11_DISP = x11.XOpenDisplay(None)
@@ -112,7 +123,7 @@ class AnimationAssets:
 
         cap = cv2.VideoCapture(str(path))
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        stride = max(1, total // max_frames) if (max_frames > 0 and total > max_frames) else 1
+        stride = max(1, round(total / max_frames)) if (max_frames > 0 and total > max_frames) else 1
         idx = 0
         while True:
             ret, frame = cap.read()
@@ -214,6 +225,8 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self._is_dead = False
         self._closing = False
         self._current_parent_xid = None
+        self._parent_origin = (0, 0)
+        self._last_mask_key: Optional[Tuple[int, int, float]] = None
 
         # Live morphed dimensions
         self.card_w = self.COMPACT_W
@@ -435,7 +448,11 @@ class LinuxNotchOverlayWindow(Gtk.Window):
             return
         w = max(1, int(round(self.card_w)))
         h = max(1, int(round(self.card_h)))
-        rad = min(self.corner_radius, w / 2.0, h / 2.0)
+        rad = round(min(self.corner_radius, w / 2.0, h / 2.0), 1)
+        mask_key = (w, h, rad)
+        if mask_key == getattr(self, "_last_mask_key", None):
+            return
+        self._last_mask_key = mask_key
 
         surf = cairo.ImageSurface(cairo.FORMAT_A1, w, h)
         cr = cairo.Context(surf)
@@ -477,8 +494,8 @@ class LinuxNotchOverlayWindow(Gtk.Window):
                 except Exception:
                     pass
             self._current_parent_xid = None
+            self._parent_origin = (0, 0)
             self.destroy()
-            AnimationAssets.release_secondary()
             if x11 and _X11_DISP:
                 x11.XFlush(_X11_DISP)
         except Exception:
@@ -559,9 +576,10 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         h = max(1, int(round(self.card_h)))
         if monitor:
             geom = monitor.get_geometry()
+            ox, oy = getattr(self, "_parent_origin", (0, 0))
             shake_x = math.sin(self.anim_tick * 26.0) * 6.0 * self.shake_decay
-            x = geom.x + (geom.width - w) // 2 + int(shake_x)
-            y = int(round(self.current_y))
+            x = geom.x + (geom.width - w) // 2 + int(shake_x) - ox
+            y = int(round(self.current_y)) - oy
             try:
                 self.set_size_request(w, h)
                 self.canvas.set_size_request(w, h)
@@ -614,13 +632,28 @@ class LinuxNotchOverlayWindow(Gtk.Window):
             x = geom.x + (geom.width - int(round(self.card_w))) // 2
             y = int(round(self.current_y))
             try:
+                display.sync()
+                ss_ox, ss_oy = 0, 0
+                try:
+                    root_win = x11.XDefaultRootWindow(_X11_DISP)
+                    ox, oy = ctypes.c_int(0), ctypes.c_int(0)
+                    child = ctypes.c_ulong(0)
+                    if x11.XTranslateCoordinates(
+                        _X11_DISP, ss_xid, root_win, 0, 0,
+                        ctypes.byref(ox), ctypes.byref(oy), ctypes.byref(child),
+                    ):
+                        ss_ox, ss_oy = ox.value, oy.value
+                except Exception:
+                    pass
+                self._parent_origin = (ss_ox, ss_oy)
                 print(f"[NotchOverlay] Reparenting card ({int(self.card_w)}x{int(self.card_h)}) into screensaver {hex(ss_xid)}")
-                x11.XReparentWindow(_X11_DISP, xid, ss_xid, int(x), int(y))
+                x11.XReparentWindow(_X11_DISP, xid, ss_xid, int(x) - ss_ox, int(y) - ss_oy)
                 self._current_parent_xid = ss_xid
                 x11.XMapWindow(_X11_DISP, xid)
                 x11.XRaiseWindow(_X11_DISP, xid)
                 x11.XFlush(_X11_DISP)
                 self.show_all()
+                self._last_mask_key = None
                 self.apply_shape_mask()
                 self.reposition()
             except Exception as e:
@@ -642,6 +675,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
                 except Exception:
                     pass
         self._current_parent_xid = None
+        self._parent_origin = (0, 0)
 
     def show_all(self) -> None:
         if not self._is_allowed_to_show():
@@ -735,7 +769,8 @@ class LinuxNotchOverlayWindow(Gtk.Window):
         self._status_text = reason_text or "Unable to detect face"
         self._status_is_error = False
         self.pwd_entry.set_text("")
-        self.entry_wrapper.hide()
+        self.entry_wrapper.show()
+        self.pwd_entry.show()
 
         self.target_w = self.EXPANDED_W
         self.target_h = self.EXPANDED_H
@@ -759,6 +794,7 @@ class LinuxNotchOverlayWindow(Gtk.Window):
 
         self.apply_shape_mask()
         self.reposition()
+        GLib.idle_add(self._focus_password_entry)
         self.queue_draw()
         self._flush_updates()
         self._start_anim_loop()
@@ -907,8 +943,8 @@ class LinuxNotchOverlayWindow(Gtk.Window):
             self.pwd_entry.set_text("")
             self.entry_wrapper.hide()
             log_security_event("PASSWORD_VERIFIED", target_label)
-            self._pwd_done_event.set()
             self.finish_success(auto_collapse_ms=320)
+            self._pwd_done_event.set()
         else:
             self._pwd_failures = getattr(self, "_pwd_failures", 0) + 1
             self.pwd_entry.set_text("")

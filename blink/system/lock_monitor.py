@@ -188,7 +188,7 @@ else:
 
 
 class LinuxLockMonitor:
-    _lock = threading.Lock()
+    _lock = threading.RLock()
     _cached_session_bus = None
     _cached_screensavers_bus = None
     _cached_screensavers: Optional[List[Any]] = None
@@ -383,15 +383,20 @@ class LinuxLockMonitor:
     def iter_active_screensavers(cls, bus, use_cache: bool = False):
         """Yields D-Bus proxy objects only for screensaver services already owned on the session bus."""
         now = time.monotonic()
-        if (
-            use_cache
-            and cls._cached_screensavers is not None
-            and cls._cached_screensavers_bus is bus
-            and (now - cls._cached_screensavers_ts) < 15.0
-        ):
-            for obj in cls._cached_screensavers:
-                yield obj
-            return
+        if use_cache:
+            with cls._lock:
+                if (
+                    cls._cached_screensavers is not None
+                    and cls._cached_screensavers_bus is bus
+                    and (now - cls._cached_screensavers_ts) < 15.0
+                ):
+                    cached = list(cls._cached_screensavers)
+                else:
+                    cached = None
+            if cached is not None:
+                for obj in cached:
+                    yield obj
+                return
 
         owned_services = cls._get_owned_services(bus)
         proxies = []
@@ -403,9 +408,10 @@ class LinuxLockMonitor:
             except Exception:
                 continue
         if use_cache:
-            cls._cached_screensavers = proxies
-            cls._cached_screensavers_bus = bus
-            cls._cached_screensavers_ts = now
+            with cls._lock:
+                cls._cached_screensavers = proxies
+                cls._cached_screensavers_bus = bus
+                cls._cached_screensavers_ts = now
         for obj in proxies:
             yield obj
 
@@ -546,7 +552,7 @@ class LinuxLockMonitor:
                 try:
                     now = time.monotonic()
                     # When D-Bus signals are active, avoid spamming GetActive/LockedHint continuously
-                    sync_interval = 15.0 if self._dbus_subscribed else 1.5
+                    sync_interval = (5.0 if self.is_screen_locked else 15.0) if self._dbus_subscribed else 1.5
                     if (not self.is_screen_locked) or (now - last_lock_sync) >= sync_interval:
                         locked = self.is_screen_actually_locked()
                         last_lock_sync = now
@@ -642,18 +648,28 @@ class LinuxLockMonitor:
                     else:
                         self.is_sleeping = False
                         print("[LockMonitor] System woke from sleep.")
-                        # Allow USB webcam & screensaver state to settle after resume
-                        time.sleep(0.55)
-                        if self.is_screen_actually_locked():
-                            self.is_screen_locked = True
-                        self._wake_event.set()
-                        if self.on_wake:
-                            self.on_wake()
+
+                        def _deferred_wake():
+                            # Allow USB webcam & screensaver state to settle off the GLib MainLoop thread
+                            time.sleep(0.55)
+                            if not self._running:
+                                return
+                            if self.is_screen_actually_locked():
+                                self.is_screen_locked = True
+                            self._wake_event.set()
+                            if self.on_wake:
+                                self.on_wake()
+
+                        threading.Thread(target=_deferred_wake, daemon=True, name="BlinkWakeSettle").start()
+
+                def _on_prepare_for_sleep(*args):
+                    if len(args) > 4 and isinstance(args[4], (list, tuple)) and args[4]:
+                        handle_sleep(bool(args[4][0]))
 
                 sub_sleep = system_bus.subscribe(
                     sender="org.freedesktop.login1",
                     signal="PrepareForSleep",
-                    signal_fired=lambda *args: handle_sleep(bool(args[4][0])),
+                    signal_fired=_on_prepare_for_sleep,
                 )
                 self._subscriptions.append(sub_sleep)
             except Exception as e:

@@ -60,6 +60,20 @@ def get_blink_logo_pixbuf(size: int = 24) -> Optional[GdkPixbuf.Pixbuf]:
     return None
 
 
+def get_notez_logo_pixbuf(size: int = 24, fallback_path: Optional[str] = None) -> Optional[GdkPixbuf.Pixbuf]:
+    """Loads the bundled Notez icon (with fallback to the installed icon path)."""
+    candidates = [RESOURCES_DIR / "notez.png"]
+    if fallback_path:
+        candidates.append(Path(fallback_path))
+    for p in candidates:
+        if p.is_file():
+            try:
+                return GdkPixbuf.Pixbuf.new_from_file_at_scale(str(p), size, size, True)
+            except Exception:
+                continue
+    return None
+
+
 def get_system_idle_delay() -> int:
     """Reads system screensaver idle delay in minutes from Cinnamon / GNOME."""
     for schema in ["org.cinnamon.desktop.session", "org.gnome.desktop.session"]:
@@ -676,6 +690,72 @@ progressbar progress {
     background-color: #0A84FF;
     border-radius: 3px;
 }
+
+/* More Apps From Dev & Notez Integration (amber #FF9F0A accent) */
+.btn-more-apps {
+    background-color: rgba(255, 159, 10, 0.12);
+    border: 1px solid rgba(255, 159, 10, 0.30);
+    border-radius: 9px;
+    color: #FFFFFF;
+    font-size: 12px;
+    font-weight: 500;
+    padding: 7px 10px;
+    margin: 8px 10px 12px 10px;
+}
+.btn-more-apps:hover {
+    background-color: rgba(255, 159, 10, 0.22);
+    border-color: rgba(255, 159, 10, 0.50);
+}
+popover.more-apps-popover {
+    background-color: rgba(26, 26, 34, 0.98);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 14px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, 0.55);
+}
+.more-apps-heading {
+    font-size: 10px;
+    font-weight: 700;
+    color: #A1A1A6;
+    letter-spacing: 0.6px;
+}
+.more-apps-card {
+    background: linear-gradient(135deg, rgba(40, 40, 50, 0.85) 0%, rgba(28, 28, 36, 0.85) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 11px;
+    padding: 12px;
+}
+.pill-badge-amber {
+    background-color: rgba(255, 159, 10, 0.18);
+    border: 1px solid rgba(255, 159, 10, 0.45);
+    color: #FF9F0A;
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 10.5px;
+    font-weight: 600;
+}
+.btn-notez-amber {
+    background-color: #FF9F0A;
+    background-image: none;
+    color: #14141A;
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    border-radius: 7px;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 12px;
+    min-height: 24px;
+}
+.btn-notez-amber:hover {
+    background-color: #FFB340;
+}
+.notez-notice {
+    background-color: rgba(255, 159, 10, 0.14);
+    border: 1px solid rgba(255, 159, 10, 0.40);
+    border-radius: 9px;
+    color: #FFD089;
+    font-size: 11.5px;
+    padding: 8px 12px;
+    margin-top: 8px;
+}
 """
 
 
@@ -908,6 +988,7 @@ class SettingsWindow(Gtk.Window):
         self.sidebar_list.select_row(self.nav_rows["face_id"])
 
         self._last_vault_store_mtime = 0.0
+        self._last_notez_mtime_ns = -1
         GLib.timeout_add(1000, self._check_vault_auto_sync)
 
         self.connect("realize", self._on_realize)
@@ -1078,7 +1159,100 @@ class SettingsWindow(Gtk.Window):
         scroll.add(self.sidebar_list)
         vbox.pack_start(scroll, True, True, 0)
 
+        btn_more_apps = Gtk.Button()
+        btn_more_apps.get_style_context().add_class("btn-more-apps")
+        h_more = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        h_more.set_halign(Gtk.Align.CENTER)
+        notez_pb = get_notez_logo_pixbuf(18)
+        if notez_pb:
+            h_more.pack_start(Gtk.Image.new_from_pixbuf(notez_pb), False, False, 0)
+        lbl_more = Gtk.Label(label="More apps from dev")
+        h_more.pack_start(lbl_more, False, False, 0)
+        btn_more_apps.add(h_more)
+        btn_more_apps.connect("clicked", self._on_more_apps_clicked)
+        self._btn_more_apps = btn_more_apps
+        self._more_apps_popover: Optional[Gtk.Popover] = None
+        vbox.pack_end(btn_more_apps, False, False, 0)
+
         return vbox
+
+    def _on_more_apps_clicked(self, button: Gtk.Button) -> None:
+        if self._more_apps_popover is not None:
+            self._more_apps_popover.destroy()
+            self._more_apps_popover = None
+
+        bridge = self._load_notez_bridge()
+        info = bridge.detect_notez() if bridge else {}
+        installed = bool(info.get("installed"))
+        github_url = getattr(bridge, "NOTEZ_GITHUB_URL", "https://github.com/realsamay/Notez")
+
+        pop = Gtk.Popover.new(button)
+        pop.set_position(Gtk.PositionType.TOP)
+        pop.get_style_context().add_class("more-apps-popover")
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        outer.set_border_width(14)
+        outer.set_size_request(290, -1)
+
+        lbl_head = Gtk.Label(label="MORE APPS FROM DEV")
+        lbl_head.set_xalign(0)
+        lbl_head.get_style_context().add_class("more-apps-heading")
+        outer.pack_start(lbl_head, False, False, 0)
+
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.get_style_context().add_class("more-apps-card")
+
+        h_top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        pb = get_notez_logo_pixbuf(40, fallback_path=info.get("icon_path"))
+        if pb:
+            h_top.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+
+        v_title = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        lbl_name = Gtk.Label(label="Notez")
+        lbl_name.set_xalign(0)
+        lbl_name.get_style_context().add_class("row-label")
+        v_title.pack_start(lbl_name, False, False, 0)
+
+        lbl_badge = Gtk.Label(label="Installed" if installed else "Notes")
+        lbl_badge.get_style_context().add_class("pill-badge-active" if installed else "pill-badge-amber")
+        lbl_badge.set_halign(Gtk.Align.START)
+        v_title.pack_start(lbl_badge, False, False, 0)
+        h_top.pack_start(v_title, True, True, 0)
+        card.pack_start(h_top, False, False, 0)
+
+        lbl_desc = Gtk.Label(
+            label="Offline-first desktop notes with checklists, tables, voice notes & Blink Face ID locking."
+        )
+        lbl_desc.set_xalign(0)
+        lbl_desc.set_line_wrap(True)
+        lbl_desc.set_max_width_chars(38)
+        lbl_desc.get_style_context().add_class("row-desc")
+        card.pack_start(lbl_desc, False, False, 0)
+
+        h_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        if installed:
+            btn_open = Gtk.Button(label="Open Notez")
+            btn_open.get_style_context().add_class("btn-notez-amber")
+            btn_open.connect("clicked", lambda b: (pop.popdown(), self._on_open_notez_clicked()))
+            h_btns.pack_start(btn_open, False, False, 0)
+
+        btn_repo = Gtk.Button(label="GitHub Repo")
+        btn_repo.get_style_context().add_class("btn-macos")
+        btn_repo.connect(
+            "clicked",
+            lambda b, url=github_url: (
+                pop.popdown(),
+                subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+            ),
+        )
+        h_btns.pack_start(btn_repo, False, False, 0)
+        card.pack_start(h_btns, False, False, 0)
+
+        outer.pack_start(card, False, False, 0)
+        pop.add(outer)
+        outer.show_all()
+        self._more_apps_popover = pop
+        pop.popup()
 
     def _add_nav_item(self, page_id: str, label_text: str, icon_kind: str, icon_color: str) -> None:
         row = Gtk.ListBoxRow()
@@ -1109,6 +1283,7 @@ class SettingsWindow(Gtk.Window):
             if not getattr(self, "_apps_populated", False):
                 self._populate_installed_apps_async()
             self._refresh_vault_rows()
+            self._refresh_notez_rows()
             self._update_app_summary_count()
 
         if page_id in ("face_id", "camera", "diagnostics"):
@@ -1479,7 +1654,7 @@ class SettingsWindow(Gtk.Window):
 
         lbl_hero_d = Gtk.Label(label="Biometric protection for apps, sensitive folders, and private files.")
         lbl_hero_d.set_xalign(0)
-        lbl_hero_d.get_style_context().add_class("hero-desc")
+        lbl_hero_d.get_style_context().add_class("hero-sub")
 
         v_hero_info.pack_start(lbl_hero_t, False, False, 0)
         v_hero_info.pack_start(lbl_hero_d, False, False, 0)
@@ -1520,6 +1695,29 @@ class SettingsWindow(Gtk.Window):
             "Items in the vault are encrypted with military-grade AES-256-GCM. Drag and drop any file or folder here to lock it, or right-click in your file manager."
         ), False, False, 0)
 
+        # 3b. Section: Notez Locked Notes (auto-shown whenever Notez is detected)
+        self.lbl_notez_heading = self._create_group_heading("Notez Locked Notes")
+        self.lbl_notez_heading.set_no_show_all(True)
+        page.pack_start(self.lbl_notez_heading, False, False, 0)
+
+        self.group_notez = self._create_inset_group()
+        self.group_notez.set_no_show_all(True)
+        page.pack_start(self.group_notez, False, False, 0)
+
+        self.lbl_notez_notice = Gtk.Label()
+        self.lbl_notez_notice.set_xalign(0)
+        self.lbl_notez_notice.set_line_wrap(True)
+        self.lbl_notez_notice.get_style_context().add_class("notez-notice")
+        self.lbl_notez_notice.set_no_show_all(True)
+        page.pack_start(self.lbl_notez_notice, False, False, 0)
+
+        self.lbl_notez_footnote = self._create_group_footnote(
+            "Automatically synced with Notez. Blink reads locked note metadata only and never stores note contents."
+        )
+        self.lbl_notez_footnote.set_no_show_all(True)
+        page.pack_start(self.lbl_notez_footnote, False, False, 0)
+        self._refresh_notez_rows()
+
         # 4. Section: Lock Preferences & Security Level
         page.pack_start(self._create_group_heading("Security Level & Preferences"), False, False, 0)
         group_prefs = self._create_inset_group()
@@ -1540,17 +1738,24 @@ class SettingsWindow(Gtk.Window):
             self.combo_security_level,
         )
 
-        combo_grace = Gtk.ComboBoxText()
-        combo_grace.append("0", "Immediate (Always lock)")
-        combo_grace.append("60", "1 Minute")
-        combo_grace.append("300", "5 Minutes")
-        combo_grace.append("900", "15 Minutes")
+        self.combo_grace = Gtk.ComboBoxText()
+        self.combo_grace.append("0", "Immediate (Always lock)")
+        self.combo_grace.append("60", "1 Minute")
+        self.combo_grace.append("300", "5 Minutes")
+        self.combo_grace.append("900", "15 Minutes")
+        self._grace_combo_ids = {"0", "60", "300", "900"}
         current_grace = str(self.lock_mgr.get_grace_period())
-        if current_grace not in ("0", "60", "300", "900"):
-            combo_grace.append(current_grace, f"{current_grace} Seconds")
-        combo_grace.set_active_id(current_grace)
-        combo_grace.connect("changed", self._on_grace_period_changed)
-        self._add_inset_row(group_prefs, "Unlock session grace period", "How long an app stays unlocked before requiring a new face scan", combo_grace)
+        if current_grace not in self._grace_combo_ids:
+            self.combo_grace.append(current_grace, f"{current_grace} Seconds")
+            self._grace_combo_ids.add(current_grace)
+        self.combo_grace.set_active_id(current_grace)
+        self.combo_grace.connect("changed", self._on_grace_period_changed)
+        self.lbl_grace_desc = Gtk.Label()
+        self.lbl_grace_desc.set_xalign(0)
+        self.lbl_grace_desc.set_line_wrap(True)
+        self.lbl_grace_desc.get_style_context().add_class("row-desc")
+        self._add_inset_row(group_prefs, "Unlock session grace period", self.lbl_grace_desc, self.combo_grace)
+        self._sync_grace_policy_ui(cur_sec)
 
         sw_auto_relock = Gtk.Switch()
         sw_auto_relock.set_valign(Gtk.Align.CENTER)
@@ -1651,6 +1856,7 @@ class SettingsWindow(Gtk.Window):
                 lbl_desc.set_text(self._security_level_summary(new_level))
         except Exception:
             pass
+        self._sync_grace_policy_ui(new_level)
 
     def _run_vault_job(self, worker_fn, on_success=None) -> None:
         """Runs potentially large streaming vault encryption/decryption off the GTK thread so UI stays 60fps."""
@@ -1695,7 +1901,34 @@ class SettingsWindow(Gtk.Window):
         self.lock_mgr.set_enabled(state)
         return False
 
+    def _sync_grace_policy_ui(self, level: str) -> None:
+        if not hasattr(self, "combo_grace") or not hasattr(self, "lbl_grace_desc"):
+            return
+        from blink.core.config import SECURITY_POLICIES
+        cap = SECURITY_POLICIES.get(level, SECURITY_POLICIES["standard"]).get("max_grace_seconds")
+        if cap == 0:
+            self.combo_grace.set_sensitive(False)
+            self.lbl_grace_desc.set_text("Locked to 0s (Immediate) by Maximum / Fortress security level")
+        elif cap is not None:
+            self.combo_grace.set_sensitive(True)
+            self.lbl_grace_desc.set_text(f"Capped at {cap}s by High Security level (saved choice applies on Standard)")
+        else:
+            self.combo_grace.set_sensitive(True)
+            self.lbl_grace_desc.set_text("How long an app stays unlocked before requiring a new face scan")
+        eff = str(self.lock_mgr.get_grace_period())
+        if eff not in self._grace_combo_ids:
+            self.combo_grace.append(eff, f"{eff} Seconds")
+            self._grace_combo_ids.add(eff)
+        if self.combo_grace.get_active_id() != eff:
+            self._suppress_switch_verify = True
+            try:
+                self.combo_grace.set_active_id(eff)
+            finally:
+                self._suppress_switch_verify = False
+
     def _on_grace_period_changed(self, combo: Gtk.ComboBoxText) -> None:
+        if getattr(self, "_suppress_switch_verify", False):
+            return
         active_id = combo.get_active_id()
         if active_id:
             self.lock_mgr.set_grace_period(int(active_id))
@@ -1705,11 +1938,42 @@ class SettingsWindow(Gtk.Window):
         return False
 
     def _on_lock_sessions_now_clicked(self, button: Gtk.Button) -> None:
-        self.lock_mgr.revoke_all_app_sessions()
-        relocked = self.lock_mgr.relock_recent_items()
-        self._refresh_vault_rows()
-        button.set_label(f"✓ Locked ({relocked} items)" if relocked else "✓ Sessions Locked")
-        GLib.timeout_add(1800, lambda: (button.set_label("🔒 Re-Lock Now"), False)[1])
+        if getattr(self, "_vault_busy", False):
+            self._show_error_dialog("Another vault encryption/decryption operation is currently running.")
+            return
+        revoked_daemon = False
+        try:
+            from blink.core.coordinator import try_daemon_revoke_sessions
+            revoked_daemon = bool(try_daemon_revoke_sessions())
+        except Exception:
+            revoked_daemon = False
+        if not revoked_daemon:
+            self.lock_mgr.revoke_all_app_sessions()
+
+        button.set_label("🔒 Locking...")
+        button.set_sensitive(False)
+
+        def _restore():
+            try:
+                button.set_label("🔒 Re-Lock Now")
+                button.set_sensitive(True)
+            except Exception:
+                pass
+            return False
+
+        def _job():
+            try:
+                return self.lock_mgr.relock_recent_items()
+            except Exception:
+                GLib.idle_add(_restore)
+                raise
+
+        def _after(relocked):
+            button.set_sensitive(True)
+            button.set_label(f"✓ Locked ({relocked} items)" if relocked else "✓ Sessions Locked")
+            GLib.timeout_add(1800, _restore)
+
+        self._run_vault_job(_job, on_success=_after)
 
     def _on_vault_drag_data_received(self, widget, drag_context, x, y, data, info, time_val) -> None:
         uris = data.get_uris()
@@ -1755,9 +2019,28 @@ class SettingsWindow(Gtk.Window):
         self._refresh_vault_rows()
 
     def _on_install_context_menu_clicked(self, button: Gtk.Button) -> None:
-        self.lock_mgr.install_context_menus()
-        button.set_label("✓ Installed")
         button.set_sensitive(False)
+        button.set_label("Installing...")
+
+        def _bg():
+            err = None
+            try:
+                self.lock_mgr.install_context_menus()
+            except Exception as e:
+                err = e
+
+            def _done():
+                if err is not None:
+                    button.set_label("Install Context Menu")
+                    button.set_sensitive(True)
+                    self._show_error_dialog(f"Failed to install context menus:\n{err}")
+                else:
+                    button.set_label("✓ Installed")
+                return False
+
+            GLib.idle_add(_done)
+
+        threading.Thread(target=_bg, daemon=True, name="BlinkInstallCtxMenus").start()
 
     def _build_installed_apps_view(self) -> None:
         from blink.core.app_discovery import list_installed_applications
@@ -1860,7 +2143,7 @@ class SettingsWindow(Gtk.Window):
         v_info = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         lbl_name = Gtk.Label(label=app.get("name", "App"))
         lbl_name.set_xalign(0)
-        lbl_name.get_style_context().add_class("row-title")
+        lbl_name.get_style_context().add_class("row-label")
 
         sub_desc = app.get("comment") or app.get("exec", "")
         lbl_desc = Gtk.Label(label=sub_desc)
@@ -1927,6 +2210,11 @@ class SettingsWindow(Gtk.Window):
             row._badge_widget.set_text("● Guarded")
             row._badge_widget.get_style_context().add_class("pill-badge-active")
             row._badge_widget.set_visible(True)
+            threading.Thread(
+                target=self._ensure_daemon_started_if_needed,
+                daemon=True,
+                name="BlinkAppLockDaemonStart",
+            ).start()
         else:
             self.lock_mgr.remove_locked_app(app_key)
             row._badge_widget.set_visible(False)
@@ -1973,7 +2261,164 @@ class SettingsWindow(Gtk.Window):
                         self._update_app_summary_count()
         except Exception:
             pass
+        try:
+            bridge = self._load_notez_bridge()
+            if bridge is not None:
+                notez_mtime = bridge.get_notez_mtime_ns()
+                if notez_mtime != getattr(self, "_last_notez_mtime_ns", -1):
+                    self._last_notez_mtime_ns = notez_mtime
+                    if getattr(self, "_active_page", None) == "blink_lock":
+                        self._refresh_notez_rows()
+        except Exception:
+            pass
         return True
+
+    @staticmethod
+    def _load_notez_bridge():
+        try:
+            from blink.core import notez_bridge
+            return notez_bridge
+        except Exception:
+            return None
+
+    def _show_notez_notice(self, message: str, duration_ms: int = 5000) -> None:
+        if not hasattr(self, "lbl_notez_notice"):
+            return
+        self.lbl_notez_notice.set_text(message)
+        self.lbl_notez_notice.show()
+        token = getattr(self, "_notez_notice_token", 0) + 1
+        self._notez_notice_token = token
+
+        def _hide():
+            if getattr(self, "_notez_notice_token", 0) == token:
+                self.lbl_notez_notice.hide()
+            return False
+
+        GLib.timeout_add(duration_ms, _hide)
+
+    def _refresh_notez_rows(self) -> None:
+        if not hasattr(self, "group_notez"):
+            return
+        bridge = self._load_notez_bridge()
+        info = bridge.detect_notez() if bridge else {}
+        if not info.get("installed"):
+            self.lbl_notez_heading.hide()
+            self.group_notez.hide()
+            self.lbl_notez_notice.hide()
+            self.lbl_notez_footnote.hide()
+            return
+
+        self._last_notez_mtime_ns = bridge.get_notez_mtime_ns(info.get("notes_path"))
+        for child in self.group_notez.get_children():
+            self.group_notez.remove(child)
+
+        notes = bridge.list_locked_notez_notes()
+        icon_fallback = info.get("icon_path")
+
+        if not notes:
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            row.get_style_context().add_class("inset-row")
+            pb = get_notez_logo_pixbuf(26, fallback_path=icon_fallback)
+            if pb:
+                row.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+            v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            lbl_t = Gtk.Label(label="No Locked Notez Notes")
+            lbl_t.set_xalign(0)
+            lbl_t.get_style_context().add_class("row-label")
+            lbl_s = Gtk.Label(label="Lock a note inside Notez to automatically manage it here")
+            lbl_s.set_xalign(0)
+            lbl_s.get_style_context().add_class("row-desc")
+            v.pack_start(lbl_t, False, False, 0)
+            v.pack_start(lbl_s, False, False, 0)
+            row.pack_start(v, True, True, 0)
+            btn_open = Gtk.Button(label="Open Notez")
+            btn_open.get_style_context().add_class("btn-notez-amber")
+            btn_open.set_valign(Gtk.Align.CENTER)
+            btn_open.connect("clicked", lambda b: self._on_open_notez_clicked())
+            row.pack_end(btn_open, False, False, 0)
+            self.group_notez.pack_start(row, False, False, 0)
+        else:
+            for idx, note in enumerate(notes):
+                is_last = (idx == len(notes) - 1)
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+                row.get_style_context().add_class("inset-row")
+
+                pb = get_notez_logo_pixbuf(26, fallback_path=icon_fallback)
+                if pb:
+                    row.pack_start(Gtk.Image.new_from_pixbuf(pb), False, False, 0)
+
+                title = note.get("title") or "Untitled"
+                if note.get("trashed"):
+                    title = f"{title} (Trash)"
+                folder = note.get("folder") or "Notes"
+                lock_type = note.get("lock_type") or ""
+                lock_label = "Face ID" if lock_type == "blink" else "Password"
+                updated = str(note.get("updated_at") or "")[:10]
+                parts = [folder, lock_label]
+                if updated:
+                    parts.append(updated)
+
+                v = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                lbl_t = Gtk.Label(label=title)
+                lbl_t.set_xalign(0)
+                lbl_t.set_ellipsize(Pango.EllipsizeMode.END)
+                lbl_t.get_style_context().add_class("row-label")
+                lbl_s = Gtk.Label(label=" • ".join(parts))
+                lbl_s.set_xalign(0)
+                lbl_s.get_style_context().add_class("row-desc")
+                v.pack_start(lbl_t, False, False, 0)
+                v.pack_start(lbl_s, False, False, 0)
+                row.pack_start(v, True, True, 0)
+
+                h_ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+                h_ctrl.set_valign(Gtk.Align.CENTER)
+                if lock_type == "blink":
+                    btn_unlock = Gtk.Button(label="Unlock")
+                    btn_unlock.get_style_context().add_class("btn-macos-primary")
+                    btn_unlock.connect("clicked", lambda b, n=note: self._on_unlock_notez_note(n))
+                    h_ctrl.pack_start(btn_unlock, False, False, 0)
+
+                btn_open = Gtk.Button(label="Open Notez")
+                btn_open.get_style_context().add_class("btn-macos")
+                btn_open.connect("clicked", lambda b: self._on_open_notez_clicked())
+                h_ctrl.pack_start(btn_open, False, False, 0)
+                row.pack_end(h_ctrl, False, False, 0)
+
+                self.group_notez.pack_start(row, False, False, 0)
+                if not is_last:
+                    div = Gtk.Box()
+                    div.get_style_context().add_class("inset-divider")
+                    self.group_notez.pack_start(div, False, False, 0)
+
+        self.lbl_notez_heading.show()
+        self.group_notez.show_all()
+        self.lbl_notez_footnote.show()
+
+    def _on_open_notez_clicked(self) -> None:
+        bridge = self._load_notez_bridge()
+        if bridge is None or not bridge.open_notez():
+            self._show_notez_notice("Could not launch Notez. Open Notez from your app menu.")
+
+    def _on_unlock_notez_note(self, note: Dict[str, Any]) -> None:
+        bridge = self._load_notez_bridge()
+        if bridge is None:
+            return
+        if bridge.detect_notez().get("is_running"):
+            self._show_notez_notice("Notez is currently open — click Open Notez and unlock this note inside Notez.")
+            return
+
+        title = note.get("title") or "Untitled"
+        note_id = str(note.get("id") or "")
+        if not note_id:
+            return
+        if not self._verify_action_biometric(f"Notez: {title}", max_attempts=2):
+            return
+        ok, msg = bridge.unlock_notez_note(note_id)
+        if not ok:
+            self._show_notez_notice(msg or "Could not unlock note — please unlock it inside Notez.")
+            return
+        self._show_notez_notice(f"✓ Unlocked \"{title}\" in Notez.")
+        self._refresh_notez_rows()
 
     def _refresh_vault_rows(self) -> None:
         for child in self.group_vault.get_children():
@@ -2136,7 +2581,7 @@ class SettingsWindow(Gtk.Window):
                     self.lock_mgr.dismiss_recent_unlocked(str(restored))
                 elif os.path.isdir(target_path):
                     from blink.core.lock_manager import remove_folder_red_styling
-                    remove_folder_red_styling(target_path)
+                    remove_folder_red_styling(Path(target_path))
             data = self.lock_mgr._load_raw()
             filtered = [x for x in data.get("locked_items", []) if x.get("id") != it_id]
             if len(filtered) != len(data.get("locked_items", [])):

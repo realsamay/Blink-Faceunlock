@@ -12,7 +12,9 @@ import io
 import json
 import math
 import os
+import re
 import select
+import shlex
 import shutil
 import struct
 import subprocess
@@ -43,6 +45,7 @@ LEGACY_LOCKED_EXT = ".blinklock"
 LOCK_STORE_FILE = CONFIG_DIR / "locked_items.json"
 FOLDER_PAYLOAD_FILE = ".blink_payload.enc"
 FOLDER_LAUNCHER_NAME = "🔒 Unlock with Face ID.desktop"
+_WATCHER_X_ERR_HANDLER = None
 
 
 def _trim_heap() -> None:
@@ -287,7 +290,29 @@ _MIME_ICON_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128
 """
 
 
-def set_folder_red_styling(folder_path: Path) -> None:
+def _app_token_matches(part: str, needle: str) -> bool:
+    """Matches app keys/executables on non-alphanumeric token boundaries so short keys like 'code'/'arc' don't false-positive."""
+    if not part or not needle:
+        return False
+    if part == needle:
+        return True
+    return bool(re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", part))
+
+
+def _run_gio_batch(cmds: List[List[str]]) -> None:
+    if IS_WINDOWS or not cmds:
+        return
+    script = "; ".join(" ".join(shlex.quote(arg) for arg in c) for c in cmds)
+    subprocess.Popen(
+        ["sh", "-c", script],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def set_folder_red_styling(folder_path: Path | str) -> None:
+    folder_path = Path(folder_path)
     if IS_WINDOWS or not folder_path.is_dir():
         return
     path_str = str(folder_path)
@@ -308,8 +333,7 @@ def set_folder_red_styling(folder_path: Path) -> None:
             if cand.exists():
                 cmds.append(["gio", "set", "-t", "string", path_str, "metadata::custom-icon", cand.as_uri()])
                 break
-        for c in cmds:
-            subprocess.run(c, check=False, timeout=1.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _run_gio_batch(cmds)
         try:
             os.utime(folder_path, None)
         except OSError:
@@ -318,7 +342,8 @@ def set_folder_red_styling(folder_path: Path) -> None:
         print(f"[BlinkLock] Note: could not set folder red styling: {e}")
 
 
-def remove_folder_red_styling(folder_path: Path) -> None:
+def remove_folder_red_styling(folder_path: Path | str) -> None:
+    folder_path = Path(folder_path)
     if IS_WINDOWS or not folder_path.is_dir():
         return
     path_str = str(folder_path)
@@ -330,8 +355,7 @@ def remove_folder_red_styling(folder_path: Path) -> None:
             "metadata::custom-icon",
             "metadata::emblems",
         ]
-        for attr in attrs:
-            subprocess.run(["gio", "set", "-t", "unset", path_str, attr], check=False, timeout=1.0, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _run_gio_batch([["gio", "set", "-t", "unset", path_str, attr] for attr in attrs])
         try:
             os.utime(folder_path, None)
         except OSError:
@@ -365,6 +389,7 @@ def unminimize_x11_window(win_id: str | int) -> bool:
     """Restores, unminimizes, and raises an X11 window over the current active window."""
     if IS_WINDOWS or not win_id:
         return False
+    win_hex = None
     try:
         win_num = int(win_id, 16) if isinstance(win_id, str) and win_id.startswith("0x") else int(win_id)
         win_hex = hex(win_num)
@@ -383,72 +408,73 @@ def unminimize_x11_window(win_id: str | int) -> bool:
         x11.XFlush.argtypes = [ctypes.c_void_p]
         x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
 
-        # Guard against BadMatch/BadWindow errors killing daemon process
-        XErrorHandler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
-        _err_cb = XErrorHandler(lambda d, e: 0)
-        x11.XSetErrorHandler.argtypes = [XErrorHandler]
-        x11.XSetErrorHandler(_err_cb)
+        # Keep C error callback alive on module global so async BadMatch/BadWindow never SIGSEGVs
+        global _WATCHER_X_ERR_HANDLER
+        if _WATCHER_X_ERR_HANDLER is None:
+            err_t = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+            _WATCHER_X_ERR_HANDLER = err_t(lambda d, e: 0)
+        x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        x11.XSetErrorHandler(_WATCHER_X_ERR_HANDLER)
 
         disp = x11.XOpenDisplay(None)
-        if not disp:
-            return False
-        try:
-            root = x11.XDefaultRootWindow(disp)
-            atom_active = x11.XInternAtom(disp, b"_NET_ACTIVE_WINDOW", False)
-            atom_state = x11.XInternAtom(disp, b"_NET_WM_STATE", False)
-            atom_hidden = x11.XInternAtom(disp, b"_NET_WM_STATE_HIDDEN", False)
-            atom_demands = x11.XInternAtom(disp, b"_NET_WM_STATE_DEMANDS_ATTENTION", False)
-            mask = 0x00100000 | 0x00020000  # SubstructureRedirectMask | SubstructureNotifyMask
-
-            # 1. Remove _NET_WM_STATE_HIDDEN and _NET_WM_STATE_DEMANDS_ATTENTION
-            ev_state = _XEvent()
-            ev_state.type = 33
-            ev_state.xclient.window = win_num
-            ev_state.xclient.message_type = atom_state
-            ev_state.xclient.format = 32
-            ev_state.xclient.data[0] = 0  # _NET_WM_STATE_REMOVE
-            ev_state.xclient.data[1] = atom_hidden
-            ev_state.xclient.data[2] = atom_demands
-            ev_state.xclient.data[3] = 2  # pager/user interaction
-            ev_state.xclient.data[4] = 0
-            x11.XSendEvent(disp, root, False, mask, ctypes.byref(ev_state))
-
-            # 2. Direct map and raise to top of stacking order
-            x11.XMapWindow(disp, win_num)
-            x11.XMapRaised(disp, win_num)
-            x11.XRaiseWindow(disp, win_num)
-
-            # 3. Request window manager activate/focus window over current window
-            ev_act = _XEvent()
-            ev_act.type = 33
-            ev_act.xclient.window = win_num
-            ev_act.xclient.message_type = atom_active
-            ev_act.xclient.format = 32
-            ev_act.xclient.data[0] = 2  # pager source bypasses focus-stealing prevention
-            ev_act.xclient.data[1] = 0
-            ev_act.xclient.data[2] = 0
-            ev_act.xclient.data[3] = 0
-            ev_act.xclient.data[4] = 0
-            x11.XSendEvent(disp, root, False, mask, ctypes.byref(ev_act))
-            x11.XFlush(disp)
-        finally:
-            x11.XCloseDisplay(disp)
-
-        # 4. Also dispatch non-blocking wmctrl raise/activate so Muffin brings it onto current workspace & above active window
-        if shutil.which("wmctrl"):
+        if disp:
             try:
-                subprocess.Popen(
-                    ["wmctrl", "-i", "-a", win_hex],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except Exception:
-                pass
+                root = x11.XDefaultRootWindow(disp)
+                atom_active = x11.XInternAtom(disp, b"_NET_ACTIVE_WINDOW", False)
+                atom_state = x11.XInternAtom(disp, b"_NET_WM_STATE", False)
+                atom_hidden = x11.XInternAtom(disp, b"_NET_WM_STATE_HIDDEN", False)
+                atom_demands = x11.XInternAtom(disp, b"_NET_WM_STATE_DEMANDS_ATTENTION", False)
+                mask = 0x00100000 | 0x00020000  # SubstructureRedirectMask | SubstructureNotifyMask
 
-        return True
+                # 1. Remove _NET_WM_STATE_HIDDEN and _NET_WM_STATE_DEMANDS_ATTENTION
+                ev_state = _XEvent()
+                ev_state.type = 33
+                ev_state.xclient.window = win_num
+                ev_state.xclient.message_type = atom_state
+                ev_state.xclient.format = 32
+                ev_state.xclient.data[0] = 0  # _NET_WM_STATE_REMOVE
+                ev_state.xclient.data[1] = atom_hidden
+                ev_state.xclient.data[2] = atom_demands
+                ev_state.xclient.data[3] = 2  # pager/user interaction
+                ev_state.xclient.data[4] = 0
+                x11.XSendEvent(disp, root, False, mask, ctypes.byref(ev_state))
+
+                # 2. Direct map and raise to top of stacking order
+                x11.XMapWindow(disp, win_num)
+                x11.XMapRaised(disp, win_num)
+                x11.XRaiseWindow(disp, win_num)
+
+                # 3. Request window manager activate/focus window over current window
+                ev_act = _XEvent()
+                ev_act.type = 33
+                ev_act.xclient.window = win_num
+                ev_act.xclient.message_type = atom_active
+                ev_act.xclient.format = 32
+                ev_act.xclient.data[0] = 2  # pager source bypasses focus-stealing prevention
+                ev_act.xclient.data[1] = 0
+                ev_act.xclient.data[2] = 0
+                ev_act.xclient.data[3] = 0
+                ev_act.xclient.data[4] = 0
+                x11.XSendEvent(disp, root, False, mask, ctypes.byref(ev_act))
+                x11.XFlush(disp)
+            finally:
+                x11.XCloseDisplay(disp)
+            return True
     except Exception as e:
         print(f"[BlinkLock] Error unminimizing X11 window {win_id}: {e}")
-        return False
+
+    # Fallback to wmctrl only if direct X11 restore did not succeed
+    if win_hex and shutil.which("wmctrl"):
+        try:
+            subprocess.Popen(
+                ["wmctrl", "-i", "-a", win_hex],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            pass
+    return False
 
 
 class BlinkLockManager:
@@ -796,7 +822,13 @@ NoDisplay=true
         except Exception as e:
             print(f"[BlinkLock] Notice: could not configure Linux MIME handler: {e}")
 
-    def lock_path(self, target_path: str | Path) -> Dict[str, Any]:
+    def lock_path(
+        self,
+        target_path: str | Path,
+        *,
+        precomputed_size: Optional[int] = None,
+        skip_locked_check: bool = False,
+    ) -> Dict[str, Any]:
         """Streams files/folders into AES-256-GCM v3 chunked containers (O(1) RAM, no 512 MB cap).
         Folders stay in-place with red emblem/icon; files seal into <filename>.blink.
         """
@@ -804,7 +836,7 @@ NoDisplay=true
         if not p.exists():
             raise FileNotFoundError(f"Path does not exist: {p}")
 
-        if self.is_path_locked(p):
+        if not skip_locked_check and self.is_path_locked(p):
             raise ValueError(f"Target '{p.name}' is already protected by Blink.")
 
         is_folder = p.is_dir()
@@ -817,7 +849,7 @@ NoDisplay=true
             if dest_path.exists():
                 raise FileExistsError(f"Locked container already exists: {dest_path.name}")
 
-        total_size = _estimate_target_bytes(p)
+        total_size = precomputed_size if precomputed_size is not None else _estimate_target_bytes(p)
         free_bytes = shutil.disk_usage(free_anchor).free
         if free_bytes < total_size + (64 * 1024 * 1024):
             need_mb = max(1, total_size // (1024 * 1024))
@@ -927,14 +959,25 @@ NoDisplay=true
         return item_record
 
     @staticmethod
+    def _validate_tar_member(member: tarfile.TarInfo, target_dir: Path, target_resolved: Path) -> None:
+        member_path = (target_dir / member.name).resolve()
+        if member_path != target_resolved and not str(member_path).startswith(str(target_resolved) + os.sep):
+            raise PermissionError(f"Malicious archive member path detected: {member.name}")
+        if member_path != target_resolved and FOLDER_PAYLOAD_FILE in member_path.relative_to(target_resolved).parts:
+            raise PermissionError(f"Forbidden payload member in archive: {member.name}")
+        if member.issym() or member.islnk():
+            link_base = member_path.parent if member.issym() else target_resolved
+            link_target = (link_base / member.linkname).resolve()
+            if link_target != target_resolved and not str(link_target).startswith(str(target_resolved) + os.sep):
+                raise PermissionError(f"Malicious link target detected: {member.name} -> {member.linkname}")
+
+    @staticmethod
     def _safe_extract_tar(payload: bytes, target_dir: Path) -> None:
         tar_buf = io.BytesIO(payload)
         target_resolved = target_dir.resolve()
         with tarfile.open(fileobj=tar_buf, mode="r:gz") as tar:
             for member in tar.getmembers():
-                member_path = (target_dir / member.name).resolve()
-                if member_path != target_resolved and not str(member_path).startswith(str(target_resolved) + os.sep):
-                    raise PermissionError(f"Malicious archive member path detected: {member.name}")
+                BlinkLockManager._validate_tar_member(member, target_dir, target_resolved)
             if sys.version_info >= (3, 12):
                 try:
                     tar.extractall(path=target_dir, filter="data")
@@ -948,14 +991,7 @@ NoDisplay=true
         target_resolved = target_dir.resolve()
         with tarfile.open(fileobj=reader, mode="r|") as tar:
             for member in tar:
-                member_path = (target_dir / member.name).resolve()
-                if member_path != target_resolved and not str(member_path).startswith(str(target_resolved) + os.sep):
-                    raise PermissionError(f"Malicious archive member path detected: {member.name}")
-                if member.issym() or member.islnk():
-                    link_base = member_path.parent if member.issym() else target_resolved
-                    link_target = (link_base / member.linkname).resolve()
-                    if link_target != target_resolved and not str(link_target).startswith(str(target_resolved) + os.sep):
-                        raise PermissionError(f"Malicious link target detected: {member.name} -> {member.linkname}")
+                BlinkLockManager._validate_tar_member(member, target_dir, target_resolved)
                 try:
                     tar.extract(member, path=target_dir, set_attrs=True, filter="data")
                 except TypeError:
@@ -973,6 +1009,8 @@ NoDisplay=true
         is_legacy_folder_dir = lp.is_dir()
         if is_legacy_folder_dir:
             payload_path = lp / FOLDER_PAYLOAD_FILE
+            if payload_path.is_symlink() or (payload_path.exists() and payload_path.resolve().parent != lp):
+                raise PermissionError(f"Refusing to unlock symlinked or escaping payload: {FOLDER_PAYLOAD_FILE}")
             if payload_path.is_dir():
                 for item in list(payload_path.iterdir()):
                     dst = lp / item.name
@@ -1009,7 +1047,16 @@ NoDisplay=true
                     original_name = meta.get("name") or self._restored_path_from_container(lp, {}).name
 
                     if is_legacy_folder_dir:
-                        self._safe_extract_tar_stream(reader, lp)
+                        staging_dir = lp / f".blink_restore_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+                        staging_dir.mkdir(parents=True, exist_ok=True)
+                        try:
+                            self._safe_extract_tar_stream(reader, staging_dir)
+                            for item in list(staging_dir.iterdir()):
+                                shutil.move(str(item), str(lp / item.name))
+                            staging_dir.rmdir()
+                        except Exception:
+                            shutil.rmtree(staging_dir, ignore_errors=True)
+                            raise
                         f.close()
                         if (lp / FOLDER_PAYLOAD_FILE).exists():
                             (lp / FOLDER_PAYLOAD_FILE).unlink()
@@ -1052,7 +1099,6 @@ NoDisplay=true
                                         break
                                     out_f.write(blk)
                                 out_f.flush()
-                                os.fsync(out_f.fileno())
                             reader.assert_eof_verified()
                             os.replace(temp_out, dest_target)
                         except Exception:
@@ -1063,7 +1109,7 @@ NoDisplay=true
                             lp.unlink()
                         if not IS_WINDOWS:
                             try:
-                                subprocess.run(["gio", "set", "-t", "unset", str(dest_target), "metadata::emblems"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                _run_gio_batch([["gio", "set", "-t", "unset", str(dest_target), "metadata::emblems"]])
                             except Exception:
                                 pass
                     total_size = int(meta.get("size_bytes", 0))
@@ -1086,11 +1132,21 @@ NoDisplay=true
                     original_name = meta.get("name") or self._restored_path_from_container(lp, {}).name
 
                     if is_legacy_folder_dir:
+                        staging_dir = lp / f".blink_restore_{os.getpid()}_{uuid.uuid4().hex[:6]}"
+                        staging_dir.mkdir(parents=True, exist_ok=True)
+                        try:
+                            self._safe_extract_tar(payload, staging_dir)
+                            for item in list(staging_dir.iterdir()):
+                                shutil.move(str(item), str(lp / item.name))
+                            staging_dir.rmdir()
+                        except Exception:
+                            shutil.rmtree(staging_dir, ignore_errors=True)
+                            raise
+                        f.close()
                         if (lp / FOLDER_PAYLOAD_FILE).exists():
                             (lp / FOLDER_PAYLOAD_FILE).unlink()
                         if (lp / FOLDER_LAUNCHER_NAME).exists():
                             (lp / FOLDER_LAUNCHER_NAME).unlink()
-                        self._safe_extract_tar(payload, lp)
                         remove_folder_red_styling(lp)
                         dest_target = lp
                     elif item_type == "folder":
@@ -1124,7 +1180,6 @@ NoDisplay=true
                             with open(temp_out, "wb") as out_f:
                                 out_f.write(payload)
                                 out_f.flush()
-                                os.fsync(out_f.fileno())
                             os.replace(temp_out, dest_target)
                         except Exception:
                             if temp_out.exists():
@@ -1134,7 +1189,7 @@ NoDisplay=true
                             lp.unlink()
                         if not IS_WINDOWS:
                             try:
-                                subprocess.run(["gio", "set", "-t", "unset", str(dest_target), "metadata::emblems"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                _run_gio_batch([["gio", "set", "-t", "unset", str(dest_target), "metadata::emblems"]])
                             except Exception:
                                 pass
         finally:
@@ -1507,6 +1562,7 @@ class AppLockWatcher(threading.Thread):
             lib.XPending.argtypes = [ctypes.c_void_p]
             lib.XPending.restype = ctypes.c_int
             lib.XNextEvent.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            lib.XIconifyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
             lib.XFlush.argtypes = [ctypes.c_void_p]
             lib.XSetErrorHandler.argtypes = [ctypes.c_void_p]
             # Keep C error callback alive on module global so dead FM windows never abort daemon
@@ -1577,6 +1633,17 @@ class AppLockWatcher(threading.Thread):
                     finally:
                         if prop_ptr.value:
                             lib.XFree(prop_ptr)
+            except Exception:
+                pass
+        if shutil.which("xprop"):
+            try:
+                out = subprocess.check_output(
+                    ["xprop", "-id", win_id_hex, "_NET_WM_NAME"],
+                    stderr=subprocess.DEVNULL,
+                    timeout=0.15,
+                ).decode("utf-8", errors="ignore")
+                if "=" in out:
+                    return out.split("=", 1)[1].strip().strip('"')
             except Exception:
                 pass
         return ""
@@ -1723,7 +1790,7 @@ class AppLockWatcher(threading.Thread):
                         self._folder_cooldown[lp_key] = time.monotonic() + 3.0
                         threading.Thread(
                             target=self._authenticate_folder_unlock,
-                            args=(matched_folder, win_id_hex, x11_state),
+                            args=(matched_folder, win_id_hex, None),
                             daemon=True,
                         ).start()
                 return
@@ -1738,7 +1805,7 @@ class AppLockWatcher(threading.Thread):
                 ak = app.get("key", "").lower()
                 aexe = app.get("exe", "").lower()
                 for part in parts:
-                    if part == ak or part == aexe or ak in part or (aexe and aexe in part):
+                    if _app_token_matches(part, ak) or _app_token_matches(part, aexe):
                         matched_app = app
                         break
                 if matched_app:
@@ -1765,7 +1832,7 @@ class AppLockWatcher(threading.Thread):
                             self._folder_cooldown[lp_key] = time.monotonic() + 3.0
                             threading.Thread(
                                 target=self._authenticate_folder_unlock,
-                                args=(matched_folder, win_id_hex, x11_state),
+                                args=(matched_folder, win_id_hex, None),
                                 daemon=True,
                             ).start()
                 else:
@@ -1788,19 +1855,22 @@ class AppLockWatcher(threading.Thread):
             # App is locked! Immediately minimize the window to protect privacy
             print(f"[AppLockWatcher] Intercepted locked app '{app_name}' (Window {win_id_hex}). Minimizing...")
             try:
-                import ctypes
-                x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
-                x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
-                x11.XOpenDisplay.restype = ctypes.c_void_p
-                x11.XIconifyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
-                x11.XFlush.argtypes = [ctypes.c_void_p]
-                x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
-                disp = x11.XOpenDisplay(None)
-                if disp:
-                    win_num = int(win_id_hex, 16)
-                    x11.XIconifyWindow(disp, win_num, 0)
-                    x11.XFlush(disp)
-                    x11.XCloseDisplay(disp)
+                win_num = int(win_id_hex, 16)
+                if x11_state and x11_state.get("disp"):
+                    x11_state["lib"].XIconifyWindow(x11_state["disp"], win_num, 0)
+                    x11_state["lib"].XFlush(x11_state["disp"])
+                else:
+                    x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+                    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+                    x11.XOpenDisplay.restype = ctypes.c_void_p
+                    x11.XIconifyWindow.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int]
+                    x11.XFlush.argtypes = [ctypes.c_void_p]
+                    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+                    disp = x11.XOpenDisplay(None)
+                    if disp:
+                        x11.XIconifyWindow(disp, win_num, 0)
+                        x11.XFlush(disp)
+                        x11.XCloseDisplay(disp)
             except Exception:
                 pass
 
@@ -1813,16 +1883,16 @@ class AppLockWatcher(threading.Thread):
         except Exception:
             pass
 
-    def _authenticate_folder_unlock(self, item: Dict[str, Any], win_id_hex: str, x11_state: Optional[Dict[str, Any]]) -> None:
+    def _authenticate_folder_unlock(self, item: Dict[str, Any], win_id_hex: str, x11_state: Optional[Dict[str, Any]] = None) -> None:
         if not self._authenticating_lock.acquire(blocking=False):
             return
         locked_path = item.get("locked_path", "")
         folder_name = item.get("name") or Path(locked_path).name
+        verified = False
         try:
             if not self.lock_manager.is_path_locked(locked_path):
                 return
             print(f"[AppLockWatcher] Locked folder '{folder_name}' opened in file manager. Triggering Face ID...")
-            verified = False
             if self.coordinator and hasattr(self.coordinator, "authenticate_with_fallback"):
                 policy = BlinkSettings.load().effective_security_policy()
                 eff_attempts = min(2, int(policy.get("max_face_attempts", 2)))
@@ -1842,7 +1912,7 @@ class AppLockWatcher(threading.Thread):
                 restored = self.lock_manager.unlock_path(locked_path)
                 print(f"[AppLockWatcher] Decrypted locked folder '{folder_name}' -> {restored}")
                 from blink.system.keystroke_injector import LinuxKeystrokeInjector
-                time.sleep(0.12)
+                time.sleep(0.04)
                 if self._query_active_window_hex(x11_state) == win_id_hex:
                     LinuxKeystrokeInjector.send_key("f5", alt=False)
                 _trim_heap()
@@ -1858,10 +1928,10 @@ class AppLockWatcher(threading.Thread):
             print(f"[AppLockWatcher] Folder unlock error for '{folder_name}': {e}")
         finally:
             if self.coordinator and getattr(self.coordinator, "overlay", None) and not getattr(self.coordinator.overlay, "_is_dead", False):
-                time.sleep(0.32)
                 ov = self.coordinator.overlay
                 self.coordinator.overlay = None
-                self.coordinator._run_on_ui(ov.clean_close)
+                if not verified and getattr(ov, "_auto_collapse_id", None) is None:
+                    self.coordinator._run_on_ui(ov.clean_close)
             self._folder_cooldown[str(Path(locked_path).resolve())] = time.monotonic() + 3.0
             self._last_fm_title = ""
             self._authenticating_lock.release()
@@ -1923,13 +1993,13 @@ class AppLockWatcher(threading.Thread):
     def _authenticate_app_unlock(self, app: Dict[str, Any], win_id_hex: str) -> None:
         if not self._authenticating_lock.acquire(blocking=False):
             return  # Already authenticating
+        verified = False
         try:
             app_name = app.get("name", "Application")
             app_key = app.get("key", "")
             app_icon = app.get("icon")
             print(f"[AppLockWatcher] Launching Face ID verification for '{app_name}'...")
 
-            verified = False
             if self.coordinator and hasattr(self.coordinator, "authenticate_with_fallback"):
                 policy = BlinkSettings.load().effective_security_policy()
                 eff_attempts = min(2, int(policy.get("max_face_attempts", 2)))
@@ -1969,14 +2039,15 @@ class AppLockWatcher(threading.Thread):
                 print(f"[AppLockWatcher] Authentication cancelled or denied for '{app_name}'. Window remains minimized.")
         finally:
             if self.coordinator and getattr(self.coordinator, "overlay", None) and not getattr(self.coordinator.overlay, "_is_dead", False):
-                time.sleep(0.32)
                 ov = self.coordinator.overlay
                 self.coordinator.overlay = None
-                self.coordinator._run_on_ui(ov.clean_close)
+                if not verified and getattr(ov, "_auto_collapse_id", None) is None:
+                    self.coordinator._run_on_ui(ov.clean_close)
             self._authenticating_lock.release()
-            # Allow interacting with window
-            time.sleep(0.5)
-            self._intercepted_windows.discard(win_id_hex)
+            # Keep debounce briefly without stalling the unlock worker thread
+            t = threading.Timer(0.5, self._intercepted_windows.discard, args=(win_id_hex,))
+            t.daemon = True
+            t.start()
 
     def _authenticate_app_unlock_win(self, app: Dict[str, Any], hwnd: int) -> None:
         if not self._authenticating_lock.acquire(blocking=False):

@@ -394,6 +394,18 @@ for u in $TARGET_USERS; do
             systemctl --user daemon-reload 2>/dev/null || true
         timeout 5 runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/${UID_NUM}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${UID_NUM}/bus" \
             systemctl --user enable blink.service 2>/dev/null || true
+        if ! timeout 5 runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/${UID_NUM}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${UID_NUM}/bus" \
+            systemctl --user is-active --quiet blink.service 2>/dev/null \
+            && command -v pgrep >/dev/null 2>&1 \
+            && pgrep -u "$u" -f '/usr/lib/blink/blink/main\.py daemon' >/dev/null 2>&1; then
+            pkill -TERM -u "$u" -f '/usr/lib/blink/blink/main\.py daemon' 2>/dev/null || true
+            sleep 1
+            timeout 8 runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/${UID_NUM}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${UID_NUM}/bus" \
+                systemctl --user start blink.service 2>/dev/null || true
+        else
+            timeout 8 runuser -u "$u" -- env XDG_RUNTIME_DIR="/run/user/${UID_NUM}" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${UID_NUM}/bus" \
+                systemctl --user try-restart blink.service 2>/dev/null || true
+        fi
     fi
 done
 

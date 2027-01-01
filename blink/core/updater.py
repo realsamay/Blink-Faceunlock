@@ -262,6 +262,19 @@ def _sync_local_checkout_if_needed() -> None:
         print(f"[Updater] Notice: Local checkout sync skipped: {e}")
 
 
+def _run_elevated_install(cmd: list[str], label: str, timeout: int = 300) -> Tuple[Optional[bool], str]:
+    """Runs an elevated package install command. Returns (ok, msg) or (None, msg) if spawn failed."""
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        if proc.returncode == 0:
+            return True, f"Successfully installed via {label}."
+        return False, f"Package installation failed: {proc.stderr or proc.stdout}"
+    except subprocess.TimeoutExpired:
+        return False, f"Installation timed out after {timeout} seconds."
+    except Exception as e:
+        return None, f"Execution failed: {e}"
+
+
 def install_deb_package(deb_path: Path) -> Tuple[bool, str]:
     """
     Installs the downloaded .deb package using pkexec (Polkit root elevation).
@@ -276,30 +289,20 @@ def install_deb_package(deb_path: Path) -> Tuple[bool, str]:
     if not shutil.which("pkexec"):
         return False, "pkexec is required for graphical privilege elevation but is not installed."
 
-    # Try apt install first for clean dependency handling
-    cmd_apt = ["pkexec", "apt-get", "install", "--reinstall", "-y", deb_abs]
-    try:
-        proc = subprocess.run(cmd_apt, capture_output=True, text=True, timeout=120)
-        if proc.returncode == 0:
-            _sync_local_checkout_if_needed()
-            restart_service()
-            return True, "Successfully installed via apt."
-    except subprocess.TimeoutExpired:
-        return False, "Installation timed out after 120 seconds."
-    except Exception:
-        pass
+    ok, msg = _run_elevated_install(["pkexec", "apt-get", "install", "--reinstall", "-y", deb_abs], "apt")
+    if ok is True:
+        _sync_local_checkout_if_needed()
+        restart_service()
+        return True, msg
+    if "timed out" in msg:
+        return False, msg
 
-    # Fallback to dpkg -i
-    cmd_dpkg = ["pkexec", "dpkg", "-i", deb_abs]
-    try:
-        proc = subprocess.run(cmd_dpkg, capture_output=True, text=True, timeout=120)
-        if proc.returncode == 0:
-            _sync_local_checkout_if_needed()
-            restart_service()
-            return True, "Successfully installed via dpkg."
-        return False, f"Package installation failed: {proc.stderr or proc.stdout}"
-    except Exception as e:
-        return False, f"Execution failed: {e}"
+    ok, msg = _run_elevated_install(["pkexec", "dpkg", "-i", deb_abs], "dpkg")
+    if ok is True:
+        _sync_local_checkout_if_needed()
+        restart_service()
+        return True, msg
+    return False, msg
 
 
 def install_windows_update(exe_path: Path) -> Tuple[bool, str]:

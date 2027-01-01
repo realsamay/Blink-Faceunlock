@@ -149,7 +149,7 @@ class ArcFaceEmbedder:
             composite = 0.65 * max_sim + 0.35 * centroid_sim
 
             # 1. Direct high-confidence pose match (user looking directly at camera)
-            if max_sim >= 0.65 and centroid_sim >= 0.35:
+            if max_sim >= max(effective_thresh, 0.65) and centroid_sim >= 0.35:
                 return (identity, centroid_sim, max_sim)
 
             # 2. Balanced threshold match

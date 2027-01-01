@@ -42,7 +42,7 @@ class CryptoAndVaultTests(unittest.TestCase):
                     self.assertEqual(mode, 0o600, f"{p.name} mode should be 0600, got {oct(mode)}")
 
     def test_vault_folder_encrypt_decrypt_roundtrip_and_size_limit(self):
-        from blink.core import crypto, lock_manager
+        from blink.core import config, crypto, lock_manager
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -58,6 +58,10 @@ class CryptoAndVaultTests(unittest.TestCase):
             big_file.write_bytes(b"x")
 
             with mock.patch.multiple(
+                config,
+                CONFIG_DIR=cfg_dir,
+                AUDIT_LOG_FILE=cfg_dir / "security_audit.log",
+            ), mock.patch.multiple(
                 crypto,
                 CONFIG_DIR=cfg_dir,
                 CREDENTIALS_FILE=cfg_dir / "credentials.enc",
@@ -136,7 +140,7 @@ class CryptoAndVaultTests(unittest.TestCase):
         import tarfile
         import io
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-        from blink.core import crypto, lock_manager
+        from blink.core import config, crypto, lock_manager
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -145,6 +149,10 @@ class CryptoAndVaultTests(unittest.TestCase):
             legacy_dir.mkdir()
 
             with mock.patch.multiple(
+                config,
+                CONFIG_DIR=cfg_dir,
+                AUDIT_LOG_FILE=cfg_dir / "security_audit.log",
+            ), mock.patch.multiple(
                 crypto,
                 CONFIG_DIR=cfg_dir,
                 CREDENTIALS_FILE=cfg_dir / "credentials.enc",
@@ -553,6 +561,124 @@ class VisionLivenessUpdaterTests(unittest.TestCase):
             ov._watchdog_dismiss()
             m_close.assert_called_once()
             self.assertIsNone(ov._watchdog_id)
+
+    def test_embedder_best_match_respects_high_threshold(self):
+        from blink.vision.embedder import ArcFaceEmbedder
+
+        scored = [({"id": "1", "name": "Alice"}, 0.66, 0.66)]
+        self.assertIsNone(ArcFaceEmbedder.best_match(scored, 0.73))
+        self.assertIsNotNone(ArcFaceEmbedder.best_match(scored, 0.65))
+
+    def test_camera_stop_waits_for_stuck_thread_before_releasing(self):
+        import threading
+        from blink.vision.camera import CameraManager
+
+        cam = CameraManager()
+        fake_cap = mock.Mock()
+        release_evt = threading.Event()
+        stuck = threading.Thread(target=release_evt.wait, daemon=True)
+        stuck.start()
+        try:
+            cam._cap = fake_cap
+            cam._running = True
+            cam._thread = stuck
+            with mock.patch.object(stuck, "join", return_value=None):
+                cam.stop()
+            fake_cap.release.assert_not_called()
+        finally:
+            release_evt.set()
+            stuck.join(timeout=1.0)
+
+        cam2 = CameraManager()
+        fake_cap2 = mock.Mock()
+        exited = threading.Thread(target=lambda: None, daemon=True)
+        exited.start()
+        exited.join(timeout=1.0)
+        cam2._cap = fake_cap2
+        cam2._running = True
+        cam2._thread = exited
+        cam2.stop()
+        fake_cap2.release.assert_called_once()
+
+    def test_remove_folder_red_styling_accepts_str(self):
+        from blink.core.lock_manager import remove_folder_red_styling
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("blink.core.lock_manager.IS_WINDOWS", False), \
+                 mock.patch("blink.core.lock_manager.subprocess.Popen") as m_popen:
+                remove_folder_red_styling(str(Path(tmp)))
+                m_popen.assert_called_once()
+
+    def test_notez_bridge_metadata_filter_and_running_guard(self):
+        import json
+
+        try:
+            from blink.core import notez_bridge
+        except ImportError:
+            self.skipTest("blink.core.notez_bridge not yet present")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            notes_path = Path(tmp) / "notes.json"
+            payload = {
+                "notes": [
+                    {
+                        "id": "1",
+                        "title": "Secret Blink",
+                        "body": "<p>PRIVATE_BODY</p>",
+                        "password": "PRIVATE_PASSWORD",
+                        "folder": "Work",
+                        "pinned": True,
+                        "locked": True,
+                        "lockType": "blink",
+                        "trashed": False,
+                        "updatedAt": "2026-12-01T00:00:00.000Z",
+                    },
+                    {
+                        "id": "2",
+                        "title": "Trashed Stale",
+                        "body": "<p>OLD</p>",
+                        "folder": "Trash",
+                        "pinned": False,
+                        "locked": False,
+                        "lockType": "blink",
+                        "trashed": True,
+                        "updatedAt": "2026-12-02T00:00:00.000Z",
+                    },
+                    {
+                        "id": "3",
+                        "title": "Truthy String",
+                        "body": "<p>NO</p>",
+                        "folder": "General",
+                        "pinned": False,
+                        "locked": "true",
+                        "lockType": "blink",
+                        "trashed": False,
+                        "updatedAt": "2026-12-03T00:00:00.000Z",
+                    },
+                ],
+                "folders": ["Work", "General"],
+            }
+            notes_path.write_text(json.dumps(payload), encoding="utf-8")
+            fake_info = {
+                "installed": True,
+                "notes_path": notes_path,
+                "desktop_file": None,
+                "icon_path": None,
+                "is_running": True,
+            }
+            with mock.patch.object(notez_bridge, "detect_notez", return_value=fake_info):
+                items = notez_bridge.list_locked_notez_notes()
+                self.assertEqual([n["id"] for n in items], ["1"])
+                self.assertNotIn("body", items[0])
+                self.assertNotIn("password", items[0])
+                self.assertNotIn("PRIVATE_BODY", repr(items))
+                self.assertNotIn("PRIVATE_PASSWORD", repr(items))
+
+                ok, msg = notez_bridge.unlock_notez_note("1")
+                self.assertFalse(ok)
+                self.assertTrue(msg)
+                saved = json.loads(notes_path.read_text(encoding="utf-8"))
+                self.assertTrue(saved["notes"][0]["locked"])
 
 
 if __name__ == "__main__":

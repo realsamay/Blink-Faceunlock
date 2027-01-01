@@ -154,6 +154,15 @@ class LinuxKeystrokeInjector:
         """
         Instantly emits virtual keyboard strokes to type the password and press Enter (< 50ms total).
         """
+        if not password:
+            print("[KeystrokeInjector] Empty password; skipping injection.")
+            return False
+
+        skipped_count = sum(1 for char in password if char not in CHAR_MAP)
+        if skipped_count:
+            print(f"[KeystrokeInjector] Aborting injection: {skipped_count} unsupported character(s) not in US keymap.")
+            return False
+
         ui = cls.get_uinput()
         if not ui:
             print("[KeystrokeInjector] UInput unavailable.")
@@ -180,8 +189,6 @@ class LinuxKeystrokeInjector:
 
             # High-speed virtual key emission reliable across X11, GNOME Wayland, and XFCE/LightDM
             for char in password:
-                if char not in CHAR_MAP:
-                    continue
                 keycode, shift = CHAR_MAP[char]
 
                 if shift:

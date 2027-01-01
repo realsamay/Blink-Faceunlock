@@ -64,6 +64,28 @@ def _trim_heap() -> None:
         pass
 
 
+def try_daemon_revoke_sessions() -> bool:
+    """Asks the running blink daemon over IPC to revoke temporary app unlock sessions."""
+    if IS_WINDOWS or not DAEMON_SOCK_PATH.exists():
+        return False
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(0.5)
+        sock.connect(str(DAEMON_SOCK_PATH))
+        sock.sendall(b'{"op": "revoke_sessions"}\n')
+        resp = sock.recv(1024).decode("utf-8", errors="ignore").strip()
+        return bool(json.loads(resp or "{}").get("ok"))
+    except Exception:
+        return False
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except Exception:
+                pass
+
+
 class FaceUnlockCoordinator:
     def __init__(self, overlay: Optional[NotchOverlayWindow] = None, start_monitors: bool = True, lazy_overlay: bool = False):
         self.settings = BlinkSettings.load()
@@ -82,12 +104,13 @@ class FaceUnlockCoordinator:
         self._start_monitors = start_monitors
 
         self.camera = CameraManager(device_index=self.settings.camera_index)
-        # Lazy-load ONNX/YuNet vision models on first scan and release after 180s idle (-70+ MB idle RAM)
+        # Lazy-load ONNX/YuNet vision models on first scan and release after 600s idle (-70+ MB idle RAM)
         self._detector: Optional[FaceDetector] = None
         self._aligner: Optional[FaceAligner] = None
         self._embedder: Optional[ArcFaceEmbedder] = None
         self._models_lock = threading.Lock()
         self._idle_trim_timer: Optional[threading.Timer] = None
+        self._auto_retry_timer: Optional[threading.Timer] = None
 
         self.scan_generation = 0
         self._scan_thread: Optional[threading.Thread] = None
@@ -155,7 +178,7 @@ class FaceUnlockCoordinator:
                 pass
             self._idle_trim_timer = None
 
-    def _schedule_idle_trim(self, delay_seconds: float = 180.0) -> None:
+    def _schedule_idle_trim(self, delay_seconds: float = 600.0) -> None:
         if not self._start_monitors:
             return
         self._cancel_idle_trim()
@@ -289,6 +312,10 @@ class FaceUnlockCoordinator:
                 name="BlinkIPCWorker",
             ).start()
 
+    def _effective_scan_window(self, interactive: bool = False) -> float:
+        raw = float(self.settings.face_detection_seconds)
+        return min(2.0, max(1.3, raw)) if interactive else max(4.0, raw)
+
     def _handle_ipc_client(self, conn: socket.socket, expected_uid: int) -> None:
         try:
             conn.settimeout(2.0)
@@ -310,7 +337,13 @@ class FaceUnlockCoordinator:
                 if b"\n" in raw:
                     break
             req = json.loads(raw.decode("utf-8", errors="ignore").strip() or "{}")
-            if req.get("op") != "verify":
+            op = req.get("op")
+            if op == "revoke_sessions":
+                if self.lock_manager is not None:
+                    self.lock_manager.revoke_all_app_sessions()
+                conn.sendall(b'{"ok": true}\n')
+                return
+            if op != "verify":
                 conn.sendall(b'{"ok": false, "error": "unsupported"}\n')
                 return
 
@@ -319,6 +352,7 @@ class FaceUnlockCoordinator:
                 conn.sendall(b'{"ok": true}\n')
                 return
 
+            need_clear_key = False
             with self._auth_gate_lock:
                 ok = False
                 try:
@@ -330,16 +364,17 @@ class FaceUnlockCoordinator:
                     )
                 finally:
                     if self.overlay and not getattr(self.overlay, "_is_dead", False):
-                        if ok:
-                            time.sleep(0.38)
                         overlay_ref = self.overlay
                         self.overlay = None
-                        self._run_on_ui(overlay_ref.clean_close)
-                    if BlinkSettings.load().effective_security_policy().get("clear_key_after_op"):
-                        SecureCredentialManager.lock_session()
-                    gc.collect()
-                    _trim_heap()
+                        # On success let overlay's own 340ms _auto_dismiss close the checkmark asynchronously
+                        if not ok or IS_WINDOWS:
+                            self._run_on_ui(overlay_ref.clean_close)
+                    need_clear_key = bool(BlinkSettings.load().effective_security_policy().get("clear_key_after_op"))
             conn.sendall((json.dumps({"ok": bool(ok)}) + "\n").encode("utf-8"))
+            if need_clear_key:
+                SecureCredentialManager.lock_session()
+            gc.collect()
+            _trim_heap()
         except Exception:
             try:
                 conn.sendall(b'{"ok": false}\n')
@@ -372,7 +407,10 @@ class FaceUnlockCoordinator:
             return False
 
         self._cancel_idle_trim()
-        started = self.camera.start(device_index=self.settings.camera_index)
+        with self._lock:
+            self.scan_generation += 1
+            cam_owner = self.scan_generation
+        started = self.camera.start(device_index=self.settings.camera_index, owner=cam_owner)
         if not started:
             print("[Coordinator] Could not start camera.")
             if self.overlay and not keep_overlay_on_fail:
@@ -382,7 +420,7 @@ class FaceUnlockCoordinator:
         # Wait for the first real frame before showing the card so camera delay never eats scan time
         if not self.camera.wait_until_ready(timeout=2.2):
             print("[Coordinator] Camera timed out waiting for initial frame.")
-            self.camera.stop()
+            self.camera.stop(owner=cam_owner)
             if self.overlay and not keep_overlay_on_fail:
                 self._run_on_ui(self.overlay.finish_failure)
             return False
@@ -440,6 +478,8 @@ class FaceUnlockCoordinator:
                                     liveness_confirmed = True
                                 elif decision.kind == LivenessDecisionKind.DENIED:
                                     liveness_confirmed = False
+                                if not liveness_confirmed and not eff_heavy:
+                                    continue
 
                             emb = self.embedder.compute_embedding(aligned, flip_augment=False)
                             scored = self.embedder.score_identities(emb, active_identities)
@@ -456,16 +496,19 @@ class FaceUnlockCoordinator:
                 if self.overlay:
                     self._run_on_ui(self.overlay.finish_success, 340)
                 # Release camera asynchronously so app/folder unlocks immediately
-                threading.Thread(target=self.camera.stop, daemon=True).start()
-                t_end = time.time() + (0.14 if not IS_WINDOWS else 0.50)
-                while time.time() < t_end:
+                threading.Thread(target=self.camera.stop, kwargs={"owner": cam_owner}, daemon=True).start()
+                if IS_WINDOWS:
+                    t_end = time.time() + 0.50
+                    while time.time() < t_end:
+                        _pump_events()
+                        time.sleep(0.012)
+                else:
                     _pump_events()
-                    time.sleep(0.012)
             else:
                 print(f"[Coordinator] Biometric authentication failed/timed out for '{purpose}'.")
                 if keep_overlay_on_fail and not IS_WINDOWS:
                     # Keep overlay visible so it morphs smoothly into expanded password card
-                    threading.Thread(target=self.camera.stop, daemon=True).start()
+                    threading.Thread(target=self.camera.stop, kwargs={"owner": cam_owner}, daemon=True).start()
                     _pump_events()
                 else:
                     if self.overlay:
@@ -477,7 +520,7 @@ class FaceUnlockCoordinator:
 
         finally:
             if not (keep_overlay_on_fail and not verified and not IS_WINDOWS) and not verified:
-                self.camera.stop()
+                self.camera.stop(owner=cam_owner)
             if self.overlay and not (keep_overlay_on_fail and not verified and not IS_WINDOWS):
                 if verified and not IS_WINDOWS:
                     # Caller (or _auto_dismiss inside daemon) completes finish_success animation
@@ -517,7 +560,7 @@ class FaceUnlockCoordinator:
             return BlinkPasswordDialog.prompt(target_name=target_name, target_icon=target_icon)
 
         # Linux: multi-attempt biometric scan -> optional smooth in-pill password expansion
-        scan_timeout = min(2.0, max(1.3, float(self.settings.face_detection_seconds)))
+        scan_timeout = self._effective_scan_window(interactive=True)
         attempts = max(1, int(max_attempts))
         while True:
             verified = False
@@ -747,7 +790,7 @@ class FaceUnlockCoordinator:
         try:
             import pydbus
             bus = pydbus.SessionBus()
-            for obj in LockMonitor.iter_active_screensavers(bus):
+            for obj in LockMonitor.iter_active_screensavers(bus, use_cache=False):
                 try:
                     if hasattr(obj, "SimulateUserActivity"):
                         obj.SimulateUserActivity()
@@ -837,6 +880,12 @@ class FaceUnlockCoordinator:
             self.start_scan_cycle(camera_wait_seconds=camera_wait_seconds)
 
     def cancel_scan(self) -> None:
+        if self._auto_retry_timer is not None:
+            try:
+                self._auto_retry_timer.cancel()
+            except Exception:
+                pass
+            self._auto_retry_timer = None
         with self._lock:
             self.scan_generation += 1
         self.camera.stop()
@@ -876,6 +925,7 @@ class FaceUnlockCoordinator:
             self._scan_attempted_for_lock = True
         scan_outcome = "no_resolution"
         scan_overlay = None
+        should_auto_retry = False
         policy = self.settings.effective_security_policy()
         try:
             print(f"[Coordinator] Starting scan cycle (generation {generation}, force={force}, camera={self.settings.camera_index})...")
@@ -883,13 +933,13 @@ class FaceUnlockCoordinator:
             # 1. Start camera FIRST (retry cleanly across USB resume delay) before showing the card,
             # so animation never pops early and times out before the webcam is actually streaming.
             cam_deadline = time.monotonic() + max(1.0, float(camera_wait_seconds))
-            started = self.camera.start(device_index=self.settings.camera_index)
+            started = self.camera.start(device_index=self.settings.camera_index, owner=generation)
             while not started and time.monotonic() < cam_deadline:
                 with self._lock:
                     if generation != self.scan_generation:
                         return
                 time.sleep(0.2)
-                started = self.camera.start(device_index=self.settings.camera_index)
+                started = self.camera.start(device_index=self.settings.camera_index, owner=generation)
 
             if not started:
                 self.status_message = "Camera unavailable."
@@ -902,7 +952,15 @@ class FaceUnlockCoordinator:
                         GLib.idle_add(self.overlay.finish_failure, "Camera unavailable", "Face ID")
                 return
 
-            camera_ready = self.camera.wait_until_ready(timeout=2.5)
+            ready_timeout = 3.5 if camera_wait_seconds > 2.5 else 2.2
+            camera_ready = self.camera.wait_until_ready(timeout=ready_timeout)
+            if not camera_ready:
+                with self._lock:
+                    if generation != self.scan_generation:
+                        return
+                print("[Coordinator] Camera timed out waiting for initial frame; retrying once after reset...")
+                if self.camera.reset(owner=generation):
+                    camera_ready = self.camera.wait_until_ready(timeout=ready_timeout)
             if not camera_ready:
                 print("[Coordinator] Camera timed out waiting for initial frame.")
                 if self.settings.show_unlock_animation:
@@ -950,7 +1008,7 @@ class FaceUnlockCoordinator:
                 return
 
             # Start scan timer AFTER camera is streaming frames (never burn scan time on camera warmup)
-            scan_window = max(4.0, float(self.settings.face_detection_seconds))
+            scan_window = self._effective_scan_window(interactive=False)
             cycle_start_time = time.time()
             deadline = cycle_start_time + scan_window
             last_processed_frame_id = -1
@@ -989,7 +1047,7 @@ class FaceUnlockCoordinator:
 
                 # Skip initial auto-exposure warmup frames on resume so dark startup frames don't abort early
                 brightness = float(np.mean(frame_bgr[::4, ::4]))
-                if frames_observed > 6 and brightness < 26.0:
+                if frames_observed > 12 and brightness < 26.0:
                     low_light_frame_count += 1
                     if low_light_frame_count >= 5:
                         print(f"[Coordinator] Ambient light too low (level: {brightness:.1f} < 26.0).")
@@ -1049,6 +1107,9 @@ class FaceUnlockCoordinator:
                     elif decision.kind == LivenessDecisionKind.CONFIRMED:
                         spoof_first_seen = None
                         liveness_confirmed = True
+                    if not liveness_confirmed and not eff_heavy:
+                        time.sleep(0.015)
+                        continue
 
                 emb = self.embedder.compute_embedding(aligned_face, flip_augment=False)
                 scored = self.embedder.score_identities(emb, active_identities)
@@ -1074,11 +1135,21 @@ class FaceUnlockCoordinator:
                                     self._deactivate_xscreensaver()
                                     KeystrokeInjector.wake_screen()
                                     time.sleep(0.40)
-                                    KeystrokeInjector.type_password(password, clear_field_first=False)
+                                    typed_ok = KeystrokeInjector.type_password(password, clear_field_first=False)
                                 else:
                                     KeystrokeInjector.wake_screen()
-                                    time.sleep(0.16)
-                                    KeystrokeInjector.type_password(password)
+                                    time.sleep(0.35)
+                                    typed_ok = KeystrokeInjector.type_password(password)
+                                if not typed_ok:
+                                    print("[Coordinator] Password injection failed; unlock not submitted.")
+                                    log_security_event("UNLOCK_INJECT_FAILED", top_identity["name"])
+                                else:
+                                    def _check_still_locked():
+                                        if LockMonitor.is_screen_actually_locked():
+                                            print("[Coordinator] Screen still locked ~1s after password injection.")
+                                    t = threading.Timer(1.0, _check_still_locked)
+                                    t.daemon = True
+                                    t.start()
                         elif force:
                             time.sleep(0.70)
 
@@ -1117,7 +1188,7 @@ class FaceUnlockCoordinator:
                 self.has_armed_for_current_lock = False
 
             if scan_outcome in ("spoof_suspected", "consistently_wrong_face") and self.settings.auto_retry_once:
-                self._schedule_auto_retry()
+                should_auto_retry = True
 
             if force and self.overlay and not getattr(self.overlay, "_is_dead", False):
                 time.sleep(0.5)
@@ -1127,7 +1198,7 @@ class FaceUnlockCoordinator:
             if self.overlay and not getattr(self.overlay, "_is_dead", False):
                 GLib.idle_add(self.overlay.clean_close)
         finally:
-            self.camera.stop()
+            self.camera.stop(owner=generation)
             self._scan_in_progress = False
             # Never strand an active scanning overlay if cancelled, superseded, or screen already unlocked
             if scan_overlay and not getattr(scan_overlay, "_is_dead", False):
@@ -1139,18 +1210,35 @@ class FaceUnlockCoordinator:
                         GLib.idle_add(scan_overlay.clean_close)
                     elif scan_outcome == "cancelled":
                         GLib.idle_add(scan_overlay.clean_close)
+            if should_auto_retry:
+                self._schedule_auto_retry(expected_generation=generation)
             if policy.get("clear_key_after_op"):
                 SecureCredentialManager.lock_session()
             gc.collect()
             _trim_heap()
             self._schedule_idle_trim()
 
-    def _schedule_auto_retry(self) -> None:
+    def _schedule_auto_retry(self, expected_generation: Optional[int] = None) -> None:
         self.settings = BlinkSettings.load()
         if not self.settings.is_face_unlock_enabled:
             return
         if self.settings.auto_retry_once and not self.has_auto_retried_for_current_lock:
             self.has_auto_retried_for_current_lock = True
-            time.sleep(1.5)
-            if LockMonitor.is_screen_actually_locked():
-                self.start_scan_cycle()
+            if self._auto_retry_timer is not None:
+                try:
+                    self._auto_retry_timer.cancel()
+                except Exception:
+                    pass
+
+            def _fire_retry():
+                with self._lock:
+                    if expected_generation is not None and expected_generation != self.scan_generation:
+                        return
+                if not self._scan_in_progress and LockMonitor.is_screen_actually_locked():
+                    self.start_scan_cycle()
+
+            timer = threading.Timer(1.5, _fire_retry)
+            timer.daemon = True
+            timer.name = "BlinkAutoRetry"
+            self._auto_retry_timer = timer
+            timer.start()

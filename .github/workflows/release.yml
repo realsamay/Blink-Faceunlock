@@ -160,11 +160,11 @@ jobs:
           if [[ "${{ github.ref }}" == refs/tags/* ]]; then
             echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
           else
-            echo "tag=v2.2.13" >> $GITHUB_OUTPUT
+            echo "tag=v2.4.0" >> $GITHUB_OUTPUT
           fi
           TAG_VAL="${{ github.ref }}"
           TAG_VAL="${TAG_VAL#refs/tags/}"
-          if [[ ! "$TAG_VAL" == v* ]]; then TAG_VAL="v2.2.13"; fi
+          if [[ ! "$TAG_VAL" == v* ]]; then TAG_VAL="v2.4.0"; fi
           echo "ver=${TAG_VAL#v}" >> $GITHUB_OUTPUT
       - name: Publish or Update GitHub Release
         uses: softprops/action-gh-release@v2
@@ -187,9 +187,9 @@ jobs:
             - **🪟 Windows (10/11 64-bit)**: [`Blink-Setup-x64.exe`](https://github.com/realsamay/Blink-Faceunlock/releases/download/${{ steps.tag_info.outputs.tag }}/Blink-Setup-x64.exe)
             
             #### ✨ Highlights (${{ steps.tag_info.outputs.tag }}):
-            - **Lockscreen Crash Fix (`XQueryKeymap` SEGV)**: Fixed missing 64-bit `ctypes` `argtypes`/`restype` for `XQueryKeymap` and `XCloseDisplay` (plus a dedicated per-thread `Display*` connection) in `LinuxLockMonitor`, eliminating the instant `SIGSEGV` crash on screen lock.
-            - **Stuck Homescreen Animation Fixes**: Replaced re-entrant `Gtk.main_iteration_do` inside overlay teardown and blocking 60Hz `process_updates(True)` calls, tracked/cancelled `_anim_source_id`, added an independent backup watchdog timer (`_arm_watchdog`) so cards always dismiss even if frame callbacks stop, guaranteed overlay cleanup in IPC `finally:` and cancelled `_run_scan_cycle`, and passed `start_monitors=False` in Settings Test Scan so it never spawns duplicate monitors.
-            - **Packaging Hardening**: Added `timeout 5` around `postinst` `systemctl --user` calls so package configuration never hangs on a busy session bus.
-            - **Includes all `v2.3.0` features**: Event-driven low-CPU daemon & lazy models, smarter intentional-lock vs lid-open triggers, camera-first card timing, streaming v3 AES-256-GCM vault, security levels, and deduplicated Nemo actions.
+            - **Lockscreen Reliability & Crash Fixes**: Fixed a `CameraManager.stop()` use-after-free `SIGSEGV` against the capture thread, fixed Mint Cinnamon systemd supervision so `blink.service` manages the daemon cleanly with auto-restart, guarded `best_match()` against bypassing elevated thresholds, and hardened wake/retry timing and keystroke error reporting.
+            - **Faster App & Folder Unlocking**: Removed blocking post-match sleeps and idle animation reloads, switched to `CAP_V4L2` without artificial post-read sleeps, deferred heavy CLI imports for fast daemon IPC, tightened app matching, and fixed Panic Lock session revocation and Vault folder styling.
+            - **Full Notez Integration**: Auto-detects [Notez](https://github.com/realsamay/Notez) with zero manual setup, syncs locked note metadata live into Blink Lock (never reading note bodies or passwords), adds a "More apps from dev" sidebar popover, and updates README branding and links to `v2.4.0`.
+            - **Updater & Packaging Fixes**: Unified `apt-get`/`dpkg` timeout handling (`300s`) and ensured `postinst` cleanly replaces any orphan non-systemd daemon.
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

@@ -13,8 +13,9 @@
   <img src="https://img.shields.io/badge/Platforms-Linux%20%7C%20Windows-0078D6?style=flat" alt="Supported Platforms: Linux and Windows" />
   <img src="https://img.shields.io/badge/Privacy-100%25%20Offline-30D158?style=flat" alt="100% Offline Biometrics" />
   <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-1C1C1E?style=flat" alt="AES-256-GCM Encryption" />
-  <img src="https://img.shields.io/badge/Release-v2.2.13-0A84FF?style=flat" alt="Latest Release v2.2.13" />
+  <img src="https://img.shields.io/badge/Release-v2.4.0-0A84FF?style=flat" alt="Latest Release v2.4.0" />
   <img src="https://img.shields.io/badge/License-GPLv3-0568FD?style=flat" alt="License GPL-3.0" />
+  <a href="https://github.com/realsamay/Notez"><img src="https://img.shields.io/badge/Works%20with-Notez-FF9F0A?style=flat" alt="Works with Notez" /></a>
 </p>
 
 <p align="center">
@@ -22,11 +23,11 @@
     <img src="https://img.shields.io/badge/Official%20Website-blink--faceunlock.vercel.app-000000?style=for-the-badge&logo=vercel&logoColor=white" alt="Official Blink Face Unlock Website" />
   </a>
   &nbsp;
-  <a href="https://github.com/realsamay/Blink-Faceunlock/releases/download/v2.2.13/blink_2.2.13_amd64.deb">
+  <a href="https://github.com/realsamay/Blink-Faceunlock/releases/download/v2.4.0/blink_2.4.0_amd64.deb">
     <img src="https://img.shields.io/badge/Download%20.deb-Linux%20x64-E95420?style=for-the-badge&logo=ubuntu&logoColor=white" alt="Download .deb for Linux" />
   </a>
   &nbsp;
-  <a href="https://github.com/realsamay/Blink-Faceunlock/releases/download/v2.2.13/Blink-Setup-x64.exe">
+  <a href="https://github.com/realsamay/Blink-Faceunlock/releases/download/v2.4.0/Blink-Setup-x64.exe">
     <img src="https://img.shields.io/badge/Download%20.exe-Windows%2010%2F11-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="Download .exe for Windows" />
   </a>
 </p>
@@ -45,7 +46,11 @@
 
 All neural inference runs locally on standard CPU hardware using **YuNet** face detection and **ArcFace MobileFaceNet** (`w600k_mbf.onnx`) 512-dimensional embeddings. No biometric data, camera frames, or credentials ever leave your device.
 
-**Official Links:** [Blink Face Unlock Website](https://blink-faceunlock.vercel.app) • [Downloads (v2.2.13)](https://blink-faceunlock.vercel.app/download) • [Architecture &amp; About](https://blink-faceunlock.vercel.app/about) • [Community &amp; Support](https://blink-faceunlock.vercel.app/connect)
+**Official Links:** [Blink Face Unlock Website](https://blink-faceunlock.vercel.app) • [Downloads (v2.4.0)](https://blink-faceunlock.vercel.app/download) • [Architecture &amp; About](https://blink-faceunlock.vercel.app/about) • [Community &amp; Support](https://blink-faceunlock.vercel.app/connect)
+
+### Works with Notez
+
+Blink integrates automatically with [**Notez**](https://github.com/realsamay/Notez) with zero manual setup. When Notez is installed, Blink auto-detects it and displays your live-synced locked notes inside **Blink Lock** (metadata only—note bodies and passwords are never read or stored by Blink), letting you protect and unlock notes directly with Face ID.
 
 ---
 
@@ -106,7 +111,7 @@ All neural inference runs locally on standard CPU hardware using **YuNet** face 
 
 ## Comparison: Blink vs. Howdy vs. Windows Hello
 
-| Feature | Blink (v2.2.13) | Howdy | Windows Hello |
+| Feature | Blink (v2.4.0) | Howdy | Windows Hello |
 | :--- | :--- | :--- | :--- |
 | **Linux Support** | Cinnamon, GNOME, KDE, XFCE, MATE | PAM-based distros | Not supported |
 | **Windows 10/11 Support** | Native Win32 overlay & `SendInput` | Not supported | Native OS |
@@ -161,8 +166,8 @@ See [docs/how_it_works.md](docs/how_it_works.md) for the subsystem deep dive and
 
 #### Option A: Self-Contained Debian Package (`.deb`) — Recommended
 ```bash
-wget https://github.com/realsamay/Blink-Faceunlock/releases/download/v2.2.13/blink_2.2.13_amd64.deb
-sudo apt install ./blink_2.2.13_amd64.deb
+wget https://github.com/realsamay/Blink-Faceunlock/releases/download/v2.4.0/blink_2.4.0_amd64.deb
+sudo apt install ./blink_2.4.0_amd64.deb
 ```
 The `.deb` installer bundles an isolated Python 3.11 runtime with OpenCV, ONNX Runtime, D-Bus, cryptography, evdev, PyGObject, and the offline ONNX models pre-installed—zero external `pip` or OpenCV setup required.
 
@@ -188,7 +193,7 @@ pip install -r requirements.txt
 ### Windows (Windows 10 & Windows 11 64-bit)
 
 #### Option A: Windows Installer (`.exe`) — Recommended
-1. Download [**Blink-Setup-x64.exe**](https://github.com/realsamay/Blink-Faceunlock/releases/download/v2.2.13/Blink-Setup-x64.exe) from GitHub Releases.
+1. Download [**Blink-Setup-x64.exe**](https://github.com/realsamay/Blink-Faceunlock/releases/download/v2.4.0/Blink-Setup-x64.exe) from GitHub Releases.
 2. Run the setup wizard to install models, native binaries, context menus, and logon startup.
 
 #### Option B: Setup from Source (PowerShell / CMD as Administrator)
@@ -248,7 +253,7 @@ Blink Lock & Updates:
 Blink is an offline desktop biometric authentication application for Linux and Windows that unlocks your lockscreen, applications, files, and folders using on-device facial recognition instead of cloud servers.
 
 ### How can I get Apple Face ID or Windows Hello on Linux?
-You can install Blink via the self-contained `blink_2.2.13_amd64.deb` on Debian/Ubuntu/Mint/Kali/Lubuntu distributions, enroll your face and password in `blink settings`, and Blink automatically enables its background service and permissions. It works with regular laptop webcams as well as IR cameras.
+You can install Blink via the self-contained `blink_2.4.0_amd64.deb` on Debian/Ubuntu/Mint/Kali/Lubuntu distributions, enroll your face and password in `blink settings`, and Blink automatically enables its background service and permissions. It works with regular laptop webcams as well as IR cameras.
 
 ### How is Blink different from Howdy?
 Unlike Howdy, which focuses strictly on Linux PAM authentication and works best with IR emitters, Blink works across standard RGB webcams on both Linux and Windows, includes 5-cue anti-spoofing liveness detection, features a floating Dynamic Island UI with smooth password morphing, provides per-app and AES-256-GCM folder/file locking (`Blink Lock`), and updates in-app.
@@ -261,6 +266,12 @@ Blink supports Cinnamon, GNOME, KDE Plasma, XFCE, and MATE on X11, and integrate
 
 ### How does Blink Lock protect folders and applications?
 Locked files and folders are encrypted in-place with AES-256-GCM containers (showing red folder styling on Linux), while protected applications are intercepted upon window focus and require Face ID or password verification before opening upfront.
+
+---
+
+## Try Other Apps
+
+- [**Notez**](https://github.com/realsamay/Notez) — Offline-first desktop notes with checklists, tables, voice notes, and native Blink Face ID locking.
 
 ---
 
